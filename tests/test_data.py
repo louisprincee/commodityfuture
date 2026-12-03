@@ -8,6 +8,33 @@ from src import config as C
 from src import data as D
 
 
+def test_pickle_directory_cache_reuses_memory_without_writing_runs(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    source = data / "research" / "contracts"
+    source.mkdir(parents=True)
+    runs = tmp_path / "runs"
+    monkeypatch.setattr(C, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(C, "DATA_ROOT", data)
+    monkeypatch.setattr(C, "RUNS_DIR", runs)
+
+    first = source / "A.pkl"
+    pd.DataFrame({"value": [1]}).to_pickle(first)
+    reads = []
+
+    def build(entries):
+        reads.append([entry.name for entry in entries])
+        return pd.concat([pd.read_pickle(entry.path) for entry in entries], ignore_index=True)
+
+    original = C.cached_pickle_directory(source, "research", build_fn=build)
+    repeated = C.cached_pickle_directory(source, "research", build_fn=build)
+    assert repeated is original
+    pd.DataFrame({"value": [2]}).to_pickle(source / "B.pkl")
+    refreshed = C.cached_pickle_directory(source, "research", build_fn=build)
+    assert refreshed.value.tolist() == [1, 2]
+    assert reads == [["A.pkl"], ["A.pkl", "B.pkl"]]
+    assert not runs.exists()
+
+
 def test_partition_guards_seal_paths_and_dates():
     assert C.daily_dir("research") == C.DATA_ROOT / "research" / "daily"
     assert C.minute_dir("oos") == C.DATA_ROOT / "oos" / "minute"
@@ -177,12 +204,10 @@ def test_legacy_contracts_remain_until_their_own_last_quote():
         "contract": ["ME1501", "ME1501", "MA1506", "RB1410"],
     })
     out = D.apply_legacy_contracts(frame)
-    execution = D.apply_legacy_contracts(frame, for_execution=True)
-    for result in (out, execution):
-        old = result.loc[result.contract.eq("ME1501")]
-        assert len(old) == 2
-        assert old.symbol.eq("MA").all()
-        assert set(result.contract) == {"ME1501", "MA1506", "RB1410"}
+    old = out.loc[out.contract.eq("ME1501")]
+    assert len(old) == 2
+    assert old.symbol.eq("MA").all()
+    assert set(out.contract) == {"ME1501", "MA1506", "RB1410"}
 
 
 def test_legacy_totals_keep_successor_lot_units_and_lag_dominant_selection():

@@ -38,6 +38,25 @@ def rank_residual(score: pd.DataFrame, control: pd.DataFrame, min_names: int = 8
     return x.sub(z.mul(beta, axis=0)).where(common.sum(axis=1).ge(min_names), axis=0)
 
 
+def ols_hac(y: pd.Series, regressors: pd.DataFrame, lags: int) -> pd.DataFrame:
+    """含截距的 OLS，系数标准误用与 hac_variance 相同的 Bartlett 核；只用全部变量有效的交易日。"""
+    data = pd.concat([y.rename("_y"), regressors], axis=1).dropna()
+    x = np.column_stack([np.ones(len(data)), data[regressors.columns].to_numpy(dtype=float)])
+    target = data["_y"].to_numpy(dtype=float)
+    inverse = np.linalg.inv(x.T @ x)
+    beta = inverse @ x.T @ target
+    score = x * (target - x @ beta)[:, None]
+    meat = score.T @ score
+    for lag in range(1, min(lags, len(score) - 1) + 1):
+        gamma = score[lag:].T @ score[:-lag]
+        meat += (1 - lag / (lags + 1)) * (gamma + gamma.T)
+    se = np.sqrt(np.diag(inverse @ meat @ inverse))
+    t = np.divide(beta, se, out=np.full_like(beta, np.nan), where=se > 0)
+    p = np.array([erfc(abs(v) / sqrt(2)) if np.isfinite(v) else np.nan for v in t])
+    return pd.DataFrame({"coef": beta, "se": se, "t": t, "p": p, "days": len(data)},
+                        index=["const", *regressors.columns])
+
+
 def hac_variance(values: np.ndarray, lags: int) -> float:
     variance = float(values @ values)
     for lag in range(1, min(lags, len(values) - 1) + 1):

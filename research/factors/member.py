@@ -67,6 +67,27 @@ def daily_position_flow(tables: dict[str, pd.DataFrame], oi: pd.Series) -> pd.Se
     return (flow / oi.where(oi.gt(0))).rename("FLOW_CONTROL")
 
 
+def sticky_flow_breadth(tables: dict[str, pd.DataFrame], market: pd.DataFrame) -> pd.Series:
+    """粘性榜单席位多空变动方向广度；每条持仓侧记录等权，披露不完整则缺失。"""
+    t, m, valid = _aligned_tables(tables, market)
+    _, _, sticky, _ = seat_turnover_groups(t, m)
+    long_expected = sticky & t["L"].notna()
+    short_expected = sticky & t["S"].notna()
+    long_change = t["dL"].where(long_expected & np.isfinite(t["dL"]))
+    short_change = t["dS"].where(short_expected & np.isfinite(t["dS"]))
+    complete = ((~long_expected | long_change.notna()) &
+                (~short_expected | short_change.notna())).all(axis=1)
+    n_long, n_short = long_expected.sum(axis=1), short_expected.sum(axis=1)
+    n_total = n_long + n_short
+    directional_change = (
+        np.sign(long_change).sum(axis=1, min_count=1)
+        - np.sign(short_change).sum(axis=1, min_count=1)
+    )
+    breadth = directional_change / n_total.where(n_total.gt(0))
+    usable = valid & complete & n_long.gt(0) & n_short.gt(0)
+    return breadth.where(usable).rename("STICKY_FLOW_BREADTH")
+
+
 def market_inputs(panel: pd.DataFrame, symbol: str) -> pd.DataFrame:
     """因子所需的当日收盘收益、单边总成交量与总持仓。"""
     p = panel[panel["symbol"] == symbol].set_index("date").sort_index()
@@ -147,7 +168,7 @@ _SIGNAL_CACHE: list[tuple[pd.DataFrame, str, dict]] = []
 _SIGNAL_CACHE_SIZE = 2
 
 
-def _load_member_signals(panel, start, partition, jobs, *, extension: tuple[str, ...] = ()):
+def _load_member_signals(panel, start, partition, jobs, *, extension: tuple[str, ...] = (), raw: bool = False):
     """同一进程内按面板对象与榜单来源复用已算因子与品种榜单，跨策略/跨窗口不重复重算。"""
     from joblib import Parallel, delayed
 
@@ -213,8 +234,80 @@ def _load_member_signals(panel, start, partition, jobs, *, extension: tuple[str,
             {sym: state["factors"][sym][name] for sym in eligible.columns},
             index=eligible.index, columns=eligible.columns,
         )
-        signals[name] = matrix.where(eligible).loc[start:]
-    return signals, dominant
+        signals[name] = matrix if raw else matrix.where(eligible).loc[start:]
+    return (signals, dominant, eligible) if raw else (signals, dominant)
+
+
+TS_WINDOW = 242
+TS_MIN_HISTORY = 120
+TS_DIV_DAYS = 5
+TIMESERIES_META: dict[str, dict[str, str | int]] = {
+    "TS_IDENTITY": {"family": "timeseries", "sign": 1,
+                    "description": "2p-1 of STICKY_PERSIST_IDENTITY against its own previous 242 sessions."},
+    "TS_FLOW5": {"family": "timeseries", "sign": 1,
+                 "description": "2p-1 of STICKY_FLOW5 against its own previous 242 sessions."},
+    "TS_FLOW_DIV": {"family": "timeseries", "sign": 1,
+                    "description": "TS_FLOW5 on days when its sign is opposite to the 5-day dominant return, else 0."},
+}
+
+
+def trailing_percentile_signal(values: pd.DataFrame, window: int = TS_WINDOW,
+                               min_history: int = TS_MIN_HISTORY) -> pd.DataFrame:
+    """2p − 1：p 为当日值在此前 window 个交易日（不含当日）有效值中的中位秩分位，取值 [−1, 1]。"""
+    x = values.to_numpy(dtype=float)
+    rows, cols = x.shape
+    padded = np.vstack([np.full((window, cols), np.nan), x])
+    history = np.lib.stride_tricks.sliding_window_view(padded, window, axis=0)[:rows]
+    current = x[:, :, None]
+    count = np.isfinite(history).sum(axis=2)
+    below = (history < current).sum(axis=2)
+    tied = (history == current).sum(axis=2)
+    usable = (count >= min_history) & np.isfinite(x)
+    p = np.divide(below + 0.5 * tied, count, out=np.full((rows, cols), np.nan), where=usable)
+    return pd.DataFrame(2 * p - 1, index=values.index, columns=values.columns)
+
+
+def timeseries_factors(identity: pd.DataFrame, flow5: pd.DataFrame, ret1: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """时序会员信号（TIMESERIES_META）。ret1 为主力同合约收盘收益，收盘即知。"""
+    ts_identity = trailing_percentile_signal(identity)
+    ts_flow = trailing_percentile_signal(flow5)
+    ret = ret1.reindex_like(flow5)
+    ret_div = np.expm1(np.log1p(ret).rolling(TS_DIV_DAYS, min_periods=TS_DIV_DAYS).sum())
+    against = np.sign(ts_flow).eq(-np.sign(ret_div))
+    divergence = ts_flow.where(against, 0.0).where(ts_flow.notna() & ret_div.notna())
+    return {"TS_IDENTITY": ts_identity, "TS_FLOW5": ts_flow, "TS_FLOW_DIV": divergence}
+
+
+TS_FLOW_ACCEL_FAST = 5
+TS_FLOW_ACCEL_SLOW = 20
+TIMESERIES_FLOW_EXPERIMENT_META: dict[str, dict[str, str | int]] = {
+    "TS_FLOW_ACCEL": {
+        "family": "timeseries_flow_experiment", "sign": 1,
+        "description": "Historical percentile of trailing 5-session mean STICKY_FLOW minus its 20-session mean.",
+    },
+    "TS_FLOW_BREADTH": {
+        "family": "timeseries_flow_experiment", "sign": 1,
+        "description": "Historical percentile of the equal-weight signed change breadth across sticky long/short "
+                       "top-20 holding-list records.",
+    },
+}
+
+
+def timeseries_flow_experiment_factors(
+    flow: pd.DataFrame,
+    breadth: pd.DataFrame,
+    window: int = TS_WINDOW,
+    min_history: int = TS_MIN_HISTORY,
+) -> dict[str, pd.DataFrame]:
+    """Two frozen flow hypotheses transformed to each symbol's trailing historical percentile."""
+    acceleration = (
+        flow.rolling(TS_FLOW_ACCEL_FAST, min_periods=TS_FLOW_ACCEL_FAST).mean()
+        - flow.rolling(TS_FLOW_ACCEL_SLOW, min_periods=TS_FLOW_ACCEL_SLOW).mean()
+    )
+    return {
+        "TS_FLOW_ACCEL": trailing_percentile_signal(acceleration, window, min_history),
+        "TS_FLOW_BREADTH": trailing_percentile_signal(breadth, window, min_history),
+    }
 
 
 def crowding(tables: dict[str, pd.DataFrame], market: pd.DataFrame) -> pd.DataFrame:
@@ -634,6 +727,10 @@ def extension_factors(tables: dict[str, pd.DataFrame], market: pd.DataFrame,
         sticky_days = (sticky & held).astype(float).shift(1).rolling(242, min_periods=120).sum()
         return held & (sticky_days / held_days.where(held_days.ge(60))).ge(0.8)
 
+    @cache
+    def persist_identity_mask():
+        return identity() & _persist_mask(net, held)
+
     def skill_net():
         ret = pd.Series(np.nan, index=index) if returns is None else returns.reindex(index)
         hit = np.sign(net.where(held)).shift(1).mul(ret, axis=0)
@@ -648,9 +745,8 @@ def extension_factors(tables: dict[str, pd.DataFrame], market: pd.DataFrame,
         "STICKY_FLOW": flow,
         "STICKY_IDENTITY": lambda: net_gross_share(net, gross, identity()),
         "SEAT_SKILL_NET": skill_net,
-        "STICKY_PERSIST_IDENTITY": lambda: net_gross_share(net, gross, identity() & _persist_mask(net, held)),
+        "STICKY_PERSIST_IDENTITY": lambda: net_gross_share(net, gross, persist_identity_mask()),
         "STICKY_FLOW5": lambda: flow().where(valid).rolling(5, min_periods=5).mean(),
-        "STICKY_FLOW10": lambda: flow().where(valid).rolling(10, min_periods=10).mean(),
     }
     wanted = [*builders, *CROWDING_META] if names is None else list(names)
     unknown = sorted(set(wanted) - set(builders) - set(CROWDING_META))

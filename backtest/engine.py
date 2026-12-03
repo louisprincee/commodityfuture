@@ -21,18 +21,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-_SRC = Path(__file__).resolve().parents[1] / "src"
-if str(_SRC) not in sys.path:
-    sys.path.insert(0, str(_SRC))
-
-from src import config as C  # noqa: E402
-from src import data as D  # noqa: E402
-from costs import load_market  # noqa: E402
-from research.settings import XS_POSITION  # noqa: E402
-from strategies import Targets  # noqa: E402
-from strategies.common import HORIZON, NAME_CAP, TARGET_MULTIPLIER  # noqa: E402
-from strategies.member import persist_identity, persist_identity_flow_veto, sticky_net  # noqa: E402
-from strategies.member_price import sticky_basis_skew  # noqa: E402
+from src import config as C
+from src import data as D
+from src.costs import load_market
+from research.settings import XS_POSITION
+from strategies import Targets
+from strategies.common import HORIZON, NAME_CAP, TARGET_MULTIPLIER
+from strategies.member import persist_identity, persist_identity_flow_veto, sticky_net
+from strategies.member_price import sticky_basis_skew
 
 CAPITAL_CNY = 10_000_000
 BENCHMARK_BOOK = "LONG_ONLY_BMK"
@@ -44,7 +40,6 @@ SLIPPAGE_TICKS = 1
 LEGACY_START = pd.Timestamp(XS_POSITION["test_start"])
 WARMUP_START = pd.Timestamp("2010-01-04")
 BACKTEST_START = pd.Timestamp("2011-01-04")
-EXTENDED_START = BACKTEST_START
 TARGET_CAPACITY_DAYS = 3
 LIQUIDATION_DAYS = 5
 
@@ -97,7 +92,7 @@ def simulate(weights, contracts, market, start, *, capital=CAPITAL_CNY, neutral=
     for i, day in enumerate(dates):
         quotes = market.get(day, {})
         prior_equity = equity
-        day_pnl = daily_fee = slippage = turnover = 0.0
+        day_pnl = long_pnl = daily_fee = slippage = turnover = 0.0
         cancelled = zero_rounded = blocked_rolls = stale = limit_rejections = 0
         deadline_rejections = 0
         if non_delivery:
@@ -115,7 +110,10 @@ def simulate(weights, contracts, market, start, *, capital=CAPITAL_CNY, neutral=
             if quote and quote.open > 0:
                 if isfinite(quote.multiplier) and quote.multiplier != multiplier:
                     raise RuntimeError(f"{day.date()} {contract} 持仓时合约乘数变更，缺少换算规则")
-                day_pnl += lots * multiplier * (quote.open - basis)
+                pnl = lots * multiplier * (quote.open - basis)
+                day_pnl += pnl
+                if lots > 0:
+                    long_pnl += pnl
                 positions[contract] = (lots, quote.open, multiplier, symbol)
         equity += day_pnl
         row = targets.loc[day]
@@ -245,6 +243,8 @@ def simulate(weights, contracts, market, start, *, capital=CAPITAL_CNY, neutral=
             if quote and quote.settle > 0:
                 pnl = lots * multiplier * (quote.settle - basis)
                 day_pnl += pnl
+                if lots > 0:
+                    long_pnl += pnl
                 equity += pnl
                 positions[contract] = (lots, quote.settle, multiplier, symbol)
             else:
@@ -256,6 +256,7 @@ def simulate(weights, contracts, market, start, *, capital=CAPITAL_CNY, neutral=
         ledger.append({
             "date": day, "equity": equity, "return": equity / prior_equity - 1 if prior_equity > 0 else np.nan,
             "gross_pnl": day_pnl, "fees": daily_fee, "slippage": slippage, "traded_notional": turnover,
+            "gross_long_pnl": long_pnl, "gross_short_pnl": day_pnl - long_pnl,
             "turnover": turnover / prior_equity if prior_equity > 0 else np.nan, "margin": margin,
             "gross_notional": gross, "net_notional": notional, "margin_fraction": margin / equity if equity > 0 else np.nan,
             "open_contracts": len(positions), "open_lots": sum(abs(value[0]) for value in positions.values()),
@@ -619,24 +620,19 @@ def plot_equity_drawdown(
 #   runs/strategies/<策略>/{research,oos,2011-2025,legacy_research}/
 #   runs/strategies/benchmark/{research,oos,2011-2025,legacy_research}/
 #   runs/strategies/comparison/{research,oos,2011-2025,legacy_research}/
-FAMILIES = {"member": (sticky_net, persist_identity, persist_identity_flow_veto), "member_price": (sticky_basis_skew,)}
+FAMILIES = {"member": (sticky_net, persist_identity, persist_identity_flow_veto),
+            "member_price": (sticky_basis_skew,)}
+DEFAULT_FAMILIES = ("member", "member_price")
 MODULES = {module.STRATEGY_ID: module for books in FAMILIES.values() for module in books}
 FAMILY_OF = {module.STRATEGY_ID: family for family, books in FAMILIES.items() for module in books}
 BOOK_LABELS = {
     **{module.MAIN_BOOK: module.LABEL for module in MODULES.values()},
     BENCHMARK_BOOK: BENCHMARK_LABEL,
-    "IDENTITY_MATCHED": "持久粘性身份（共同样本）",
-    "IDENTITY_FLOW5": "身份 + 5 日持仓流",
-    "IDENTITY_FLOW10": "身份 + 10 日持仓流",
-    "IDENTITY_CONTROL": "持久粘性身份（对照）",
-    "IDENTITY_VETO": "身份 + 持仓流否决",
-    "IDENTITY_BUFFER": "身份 + 宽带缓冲",
-    "IDENTITY_GATE": "身份 + 否决 + 缓冲",
 }
 # member_price 只保留源码与各自单策略图，不进对比。
 COMPARED = [module.STRATEGY_ID for module in FAMILIES["member"]]
-# 尚无样本外评价协议的现役策略：只运行研究期；--oos 与 2011–2025 跳过，不读 2022–2025。
-# persist_identity_flow_veto 已于 2026-11-27 声明 OOS_PROTOCOL 后移出。
+# 尚无样本外评价协议的保留策略：只允许指定研究期。
+# 2026-12-02 用户条件选择后恢复原百分位否决规则；其原 OOS 协议保持有效。
 RESEARCH_ONLY: set[str] = set()
 PERIOD_LABELS = {"research": "研究期 2011–2021", "legacy_research": "旧研究期 2016–2021", "oos": "样本外 2022–2025"}
 def partition_directory_name(partition: str) -> str:
@@ -759,13 +755,14 @@ def _partition_inputs(partition: str, *, eval_panel: pd.DataFrame | None = None)
         root, data_partition = C.RESEARCH_EXECUTION_PARAMETERS, "research"
         fees = pd.read_csv(fee_path, parse_dates=["trading_date"])
         check_dates(fees["trading_date"], "历史手续费")
-    bars = D.load_contracts_span("oos" if partition == "combined" else data_partition, for_execution=True)
+    bars = D.load_contracts_span("oos" if partition == "combined" else data_partition)
     return panel, bars, fees, start, root, data_partition, check_dates
 
 
 def _save_book_run(book: str, targets: Targets, contracts: pd.DataFrame, market: dict,
                    start: pd.Timestamp, out: Path, *, neutral: bool, hold: int,
                    curve_file: str = "equity_curves.csv", save_details: bool = False) -> tuple[list[dict], pd.DataFrame]:
+    """多空等额策略使用目标乘数与策略上限，等权多头基准使用基准上限。"""
     weights = targets.weights * TARGET_MULTIPLIER if neutral else targets.weights
     name_cap = NAME_CAP if neutral else BENCHMARK_NAME_CAP
     out.mkdir(parents=True, exist_ok=True)
@@ -811,6 +808,15 @@ def _run_partition(module, partition: str, base_out: Path, jobs: int, *, inputs=
     else:
         book, curve_file = module.MAIN_BOOK, module.EQUITY_CURVE_FILE
         hold = holding_days(module.STRATEGY_ID)
+        protocol = getattr(module, "OOS_PROTOCOL" if partition == "oos" else "RESEARCH_PROTOCOL", None)
+        if protocol is not None:
+            import json
+            folder = base_out / partition_directory_name(partition)
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / "protocol.json"
+            if path.exists() and json.loads(path.read_text()) != protocol:
+                raise ValueError("已有结果的研究规格不同，须先归档再运行")
+            path.write_text(json.dumps(protocol, ensure_ascii=False, indent=2) + "\n")
         targets = module.build_targets(panel, bars, start, data_partition, jobs)
     contracts = targets.dominant.shift(1).reindex_like(targets.weights)
     check_dates(contracts.index, "策略净值交易日")
@@ -950,99 +956,11 @@ def write_comparison(partition: str, selected: list[str], equity: pd.DataFrame, 
     return out
 
 
-def _run_flow_smoothing_study(jobs: int) -> None:
-    """仅研究期：固定共同样本检验 10 日平滑相对 5 日的净增量。"""
-    from research.ic.statistics import mean_inference
-    from research.member.extensions import SMOOTHING_PROTOCOL
-    import json
-
-    out = C.strategy_dir("identity_flow_smoothing") / "research"
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "protocol.json").write_text(json.dumps(SMOOTHING_PROTOCOL, ensure_ascii=False, indent=2))
-    panel, bars, fees, start, root, partition, check_dates = _partition_inputs("research")
-    books = persist_identity.build_smoothing_study(panel, start, jobs)
-    calls = {book: target.dominant.shift(1).reindex_like(target.weights) for book, target in books.items()}
-    ids = {c for matrix in calls.values() for c in matrix.to_numpy().ravel() if isinstance(c, str)}
-    market = load_market(bars, fees, ids, start, root=root / "contracts", flat_margin=FLAT_MARGIN,
-                         partition=partition)
-    summaries, curves, ledgers = [], {}, {}
-    for book, target in books.items():
-        check_dates(target.weights.index, "平滑窗口实验")
-        rows, ledger = _save_book_run(book, target, calls[book], market, start, out / book.lower(),
-                                      neutral=True, hold=HORIZON, save_details=True)
-        summaries.extend(rows)
-        curves[book], ledgers[book] = ledger.equity, ledger
-    equity = pd.DataFrame(curves)
-    equity.to_csv(out / "equity_curves.csv", index_label="date")
-    pd.DataFrame(summaries).to_csv(out / "summary.csv", index=False)
-    yearly_returns(equity).to_csv(out / "yearly_returns.csv", index=False)
-    gain = ledgers["IDENTITY_FLOW10"]["return"] - ledgers["IDENTITY_FLOW5"]["return"]
-    stats = mean_inference(gain, 20)
-    stats["mean_daily_gain"] = stats.pop("mean_ic")
-    pd.DataFrame([dict(book="IDENTITY_FLOW10", control="IDENTITY_FLOW5", ticks=1,
-                       ann_gain=stats["mean_daily_gain"] * TD, ann_ci_low=stats["ci_low"] * TD,
-                       ann_ci_high=stats["ci_high"] * TD, hac_lags=20, **stats)]).to_csv(
-                           out / "paired_return_gain.csv", index=False)
-    _plot_performance(equity.rename(columns=BOOK_LABELS) / CAPITAL_CNY, out / "overview.png",
-                      title="身份 + 持仓流平滑窗口 · 研究期同样本 5 日 / 10 日探索")
-
-
-GATE_BOOKS = ("IDENTITY_CONTROL", "IDENTITY_VETO", "IDENTITY_BUFFER", "IDENTITY_GATE")
-
-
-def _run_identity_gate_study(jobs: int) -> None:
-    """仅研究期：持仓流开仓否决与身份宽带缓冲相对持久身份的净增量（GATE_PROTOCOL）。"""
-    from research.ic.statistics import mean_inference
-    import json
-
-    out = C.strategy_dir("identity_flow_gate") / "research"
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "protocol.json").write_text(json.dumps(persist_identity.GATE_PROTOCOL, ensure_ascii=False, indent=2),
-                                       encoding="utf-8")
-    panel, bars, fees, start, root, partition, check_dates = _partition_inputs("research")
-    books = persist_identity.build_gate_study(panel, start, jobs)
-    calls = {book: target.dominant.shift(1).reindex_like(target.weights) for book, target in books.items()}
-    ids = {c for matrix in calls.values() for c in matrix.to_numpy().ravel() if isinstance(c, str)}
-    market = load_market(bars, fees, ids, start, root=root / "contracts", flat_margin=FLAT_MARGIN,
-                         partition=partition)
-    summaries, curves, ledgers = [], {}, {}
-    for book in GATE_BOOKS:
-        target = books[book]
-        check_dates(target.weights.index, "身份持仓流门控实验")
-        rows, ledger = _save_book_run(book, target, calls[book], market, start, out / book.lower(),
-                                      neutral=True, hold=HORIZON, save_details=True)
-        summaries.extend(rows)
-        curves[book], ledgers[book] = ledger.equity, ledger
-    equity = pd.DataFrame(curves)
-    equity.to_csv(out / "equity_curves.csv", index_label="date")
-    summary = pd.DataFrame(summaries)
-    summary.to_csv(out / "summary.csv", index=False)
-    yearly_returns(equity).to_csv(out / "yearly_returns.csv", index=False)
-    control = ledgers["IDENTITY_CONTROL"]
-    one_tick = summary.loc[summary.ticks.eq(SLIPPAGE_TICKS)].set_index("book")
-    gains = []
-    for book in GATE_BOOKS[1:]:
-        gain = ledgers[book]["return"] - control["return"]
-        for period, (left, right) in {"2011-2021": (None, None), "2011-2015": (None, "2015-12-31"),
-                                      "2016-2021": ("2016-01-01", None)}.items():
-            stats = mean_inference(gain.loc[left:right], 20)
-            stats["mean_daily_gain"] = stats.pop("mean_ic")
-            gains.append(dict(
-                book=book, control="IDENTITY_CONTROL", ticks=SLIPPAGE_TICKS, period=period,
-                primary=book == "IDENTITY_GATE" and period == "2011-2021",
-                ann_gain=stats["mean_daily_gain"] * TD, ann_ci_low=stats["ci_low"] * TD,
-                ann_ci_high=stats["ci_high"] * TD, hac_lags=20,
-                turnover_ratio=one_tick.turnover[book] / one_tick.turnover["IDENTITY_CONTROL"], **stats))
-    pd.DataFrame(gains).to_csv(out / "paired_return_gain.csv", index=False)
-    _plot_performance(equity.rename(columns=BOOK_LABELS) / CAPITAL_CNY, out / "overview.png",
-                      title="持久身份 + 持仓流开仓否决 / 身份宽带缓冲 · 研究期探索")
-
-
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="python -m backtest.engine")
     parser.add_argument("strategy", nargs="?", choices=list(MODULES),
-                        help="省略时运行所选类别的全部策略；纯会员策略都在所选范围内时才写 comparison/")
-    parser.add_argument("--family", choices=list(FAMILIES), help="策略类别；省略时两类都运行")
+                        help="省略时运行所选类别的全部策略；截面会员策略都在所选范围内时才写 comparison/")
+    parser.add_argument("--family", choices=list(FAMILIES), help="策略类别；省略时批量运行原有截面策略")
     period = parser.add_mutually_exclusive_group()
     period.add_argument("--research", dest="partition", action="store_const", const="research")
     period.add_argument("--oos", dest="partition", action="store_const", const="oos")
@@ -1050,23 +968,7 @@ def main(argv: list[str]) -> int:
     period.add_argument("--partition", choices=("research", "legacy_research", "oos", "combined"))
     parser.add_argument("--end", type=int, help="回测结束年，搭配 --start")
     parser.add_argument("--jobs", type=int, default=8)
-    parser.add_argument("--flow-smoothing-study", action="store_true",
-                        help="仅研究期的身份 + 持仓流 5/10 日平滑对照，不运行 OOS")
-    parser.add_argument("--identity-gate-study", action="store_true",
-                        help="仅研究期的身份 + 持仓流开仓否决 / 宽带缓冲对照，不运行 OOS")
     args = parser.parse_args(argv)
-    if args.identity_gate_study:
-        if (args.flow_smoothing_study or args.strategy or args.family or args.start is not None
-                or args.end is not None or args.partition not in (None, "research")):
-            parser.error("门控实验只允许 --research，不与策略或其他区间搭配")
-        _run_identity_gate_study(args.jobs)
-        return 0
-    if args.flow_smoothing_study:
-        if (args.strategy or args.family or args.start is not None or args.end is not None
-                or args.partition not in (None, "research")):
-            parser.error("平滑窗口实验只允许 --research，不与策略或其他区间搭配")
-        _run_flow_smoothing_study(args.jobs)
-        return 0
     if (args.start is None) != (args.end is None):
         parser.error("--start 和 --end 须一起使用")
     partition = args.partition or "research"
@@ -1087,13 +989,13 @@ def main(argv: list[str]) -> int:
     if args.strategy:
         selected = [args.strategy]
     else:
-        families = [args.family] if args.family else list(FAMILIES)
+        families = (args.family,) if args.family else DEFAULT_FAMILIES
         selected = [module.STRATEGY_ID for family in families for module in FAMILIES[family]]
     touches_oos = partition in ("oos", "combined")
-    if touches_oos:
+    if partition != "research":
         sealed = [name for name in selected if name in RESEARCH_ONLY]
-        if args.strategy and sealed:
-            parser.error(f"{args.strategy} 尚无样本外评价协议，只允许 --research")
+        if sealed and (args.strategy or len(sealed) == len(selected)):
+            parser.error(f"{', '.join(sealed)} 只允许 --research（2011–2021）")
         selected = [name for name in selected if name not in RESEARCH_ONLY]
         if sealed:
             print(f"跳过尚无样本外协议的策略: {', '.join(sealed)}")

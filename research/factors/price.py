@@ -15,6 +15,8 @@ def basis_momentum(ret1: pd.DataFrame, ret2: pd.DataFrame, window: int = 242) ->
     return compound(ret1) - compound(ret2)
 
 
+
+
 def rolling_skew(ret1: pd.DataFrame, window: int = 242, min_periods: int = 200) -> pd.DataFrame:
     return ret1.rolling(window, min_periods=min_periods).skew()
 

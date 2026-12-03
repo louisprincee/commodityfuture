@@ -106,7 +106,7 @@ def build_inputs(jobs):
     scores = matrices(0, FACTOR_META)
     redefs = matrices(1, REDEFINITION_META)
     composition = matrices(2, ('UNLISTED_STICKY_SHARE', 'STICKY_GROSS_SHARE'))
-    bars = D.load_contracts('research', for_execution=True)
+    bars = D.load_contracts('research')
     returns = return_matrix(dominant, bars.set_index(['contract', 'date'])['open'])
     labels = {h: forward_returns(returns, h).reindex_like(scores['STICKY_NET_SHARE']) for h in HORIZONS}
     return scores, redefs, labels, composition
@@ -289,9 +289,8 @@ REDEFINITION_SERIES = (
 
 def save_factor_view(table: pd.DataFrame, out: Path, filename: str, retained) -> pd.DataFrame:
     """先保存完整检验族，再导出保留行；沿用原 q 值，不重新进行多重校正。"""
-    history = out / 'history'
-    history.mkdir(parents=True, exist_ok=True)
-    table.to_csv(history / filename, index=False)
+    out.mkdir(parents=True, exist_ok=True)
+    table.to_csv(out / f'full_{filename}', index=False)
     selected = table.loc[table.factor.isin(retained)].copy()
     selected.to_csv(out / filename, index=False)
     return selected

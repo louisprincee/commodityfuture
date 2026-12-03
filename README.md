@@ -1,6 +1,6 @@
 # 中国商品期货会员持仓研究
 
-当前保留四套策略：**粘性净多**、**持久粘性身份**、**持久身份 + 持仓流否决**、**粘性净多 + 基差动量 + 负偏度**。主研究期为 **2011–2021（2010 年预热）**，完整发现见 [研究报告](docs/research.md)。
+四套截面策略为**粘性净多**、**持久粘性身份**、**持久身份 + 持仓流否决**、**粘性净多 + 基差动量 + 负偏度**，见 [主研究报告](docs/research.md)。时序方向保留 IC 和未来收益诊断，见报告第五节。
 
 分层保持清晰：`research/` 只计算因子和统计；`strategies/` 形成目标权重；`backtest/` 负责账户、整数手、非交割执行、历史费用和绩效。三层共用 `src/` 的日面板、时点流动性池和分区守卫。
 
@@ -16,11 +16,12 @@ PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider
 说明：
 
 - `research.member.review`：在 2011–2021（2010 预热）检验会员分组、持仓流增量与末位比例插补敏感性，输出至 `runs/research/member_review/`。
-- `research.member.extensions`：展示保留的粘性身份、持仓流及 5 日平滑因子。当前 CSV 与图仅包含保留因子，完整原检验族保存于对应研究目录的 `history/`，校正值不因展示筛选而重算。
+- `research.member.timeseries`：计算会员信号的截面与逐品种时序 Spearman IC；`--flow-experiment` 运行预先声明的流量加速与方向广度 IC。结果在 `runs/research/member_timeseries/`。
+- `research.member.economic_bridge --jobs 8`：复算共同样本上的连续身份与广度确认 IC，以及身份五档未来收益。
+- `research.member.extensions`：展示保留的粘性身份、持仓流及 5 日平滑因子。当前 CSV 与图仅包含保留因子，当前完整检验族直接保存为对应研究目录下的 `full_*.csv`，校正值不因展示筛选而重算。旧实验与旧版本备份删除，不另建归档目录。
 - `backtest.engine --research` / `--oos` / `--start 2011 --end 2025`：用统一的非交割执行与历史手续费重跑现役策略及等权基准。每个策略单独存放于 `runs/strategies/<策略>/{research,oos,2011-2025}/`，基准在 `runs/strategies/benchmark/`，纯会员策略都在运行范围内时另写 `runs/strategies/comparison/`。
 - `backtest.engine persist_identity --research`：运行持久粘性身份策略，只要求自身信号有效。结果保存在 `runs/strategies/persist_identity/`。
-- `backtest.engine persist_identity_flow_veto --research`：持久粘性身份的同一候选与两端选样，5 日持仓流只否决开仓。样本外协议写在策略文件的 `OOS_PROTOCOL`，2026-11-27 已按该协议读取 2022–2025。
-- `backtest.engine --research --identity-gate-study`：研究期的身份 + 持仓流否决 / 缓冲对照实验，结果在 `runs/strategies/identity_flow_gate/research/`。
+- `backtest.engine persist_identity_flow_veto --research`：持久粘性身份的同一候选与两端选样，5 日持仓流只否决开仓。保持原身份前后10%、流量百分位≤20%/≥80%的否决规则；否决后不补人，剩余重新等权。2026-12-02 按用户条件完成一次对称人数版 OOS 比较后，因其净年化较低而恢复原版；两版比较仅作事后选择记录。
 - `backtest.engine sticky_basis_skew --research`：运行粘性净多、基差动量与负偏度的等权排名组合。持有天数只在 `strategies/member_price/sticky_basis_skew.py` 顶部的 `HOLDING_DAYS` 修改，默认 10 日；非默认持有期结果写入 `holding_<天数>/`。该策略不进入对比图或报告绩效表。
 - `backtest.engine --start 2016 --end 2021`：旧研究期入口，结果写入各策略的 `legacy_research/`。
 
@@ -41,14 +42,26 @@ PYTHONDONTWRITEBYTECODE=1 python -m download.getContractSpecifications --start-d
 | `research/factors/price.py` | 基差动量与负向偏度 |
 | `research/ic/` | IC、收益标签、HAC 与 BH |
 | `research/member/` | 2011–2021 会员研究入口 |
-| `strategies/member/` | 纯会员策略 `sticky_net`、`persist_identity`、`persist_identity_flow_veto` |
+| `strategies/member/` | 纯会员截面策略 |
 | `strategies/member_price/` | `sticky_basis_skew` |
 | `backtest/engine.py` | 整数手非交割回测与策略对比总入口 |
-| `docs/research.md`、`docs/history.md` | 活跃研究报告与口径变更记录 |
+| `docs/research.md` | 唯一活跃研究报告 |
 | `tests/` | 合成数据单元测试 |
+
+生成结果按用途存放：
+
+| 目录 | 内容 |
+| --- | --- |
+| `runs/research/panel/` | 研究期日面板、输入签名与年度品种池 |
+| `runs/research/member_review/`、`member_extensions/`、`member_timeseries/` | 当前会员因子及 IC 研究。完整检验表与展示视图存放在各研究的结果目录，需要区分时，完整表使用 `full_` 前缀 |
+| `runs/research/member_ic/`、`xs_position/` | 旧研究入口的独立复现结果 |
+| `runs/strategies/<策略>/`、`runs/strategies/benchmark/` | 独立账户的逐日账本、成交、统计与图。`research/`、`oos/`、`2011-2025/` 分别对应研究期、独立样本外和连续账户 |
+| `runs/strategies/comparison/` | 三套纯会员截面策略与基准的分区对比 |
+| `runs/research/member_timeseries/economic_bridge/` | 共同样本 IC、五档诊断与完整预声明研究记录 |
 
 ## 数据与规范
 
 - `data/research/` 存放 2010-01-04–2021-12-31；`data/oos/` 存放 2022–2025，仅限显式授权且事先声明协议的评价，已读过的结果不能用于反调规格。
 - 凭证只由鉴权函数读取，不输出、不提交；不改写原始行情与排名记录；不添加未经批准的新依赖。
 - 本地 `data/`、`runs/` 已通过 `.gitignore` 忽略，克隆后可通过上述入口重新生成。
+- 逐合约行情和执行参数直接从分区源文件读取，合并表在当前 Python 进程内复用。新运行无需 `runs/_cache/`，新进程会重新读取源文件。

@@ -65,7 +65,7 @@ def contract_spans(partition: str, start=None, end=None) -> pd.DataFrame:
     _check_dates([start, end], partition, "执行参数请求")
     if start > end or start < pd.Timestamp(C.PARTITION_WINDOWS[partition][0]):
         raise ValueError("执行参数请求日期越出分区或起止倒置")
-    bars = D.load_contracts(partition, for_execution=True)
+    bars = D.load_contracts(partition)
     available = set(D.symbols_with_data(partition))
     wanted = set()
     for symbol in available:

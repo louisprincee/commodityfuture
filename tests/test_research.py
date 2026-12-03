@@ -110,8 +110,6 @@ def test_extension_factors_use_only_information_known_at_the_close():
     assert base[["STICKY_Z250", "STICKY_IDENTITY", "SEAT_SKILL_NET"]].iloc[cut].notna().all()
     pd.testing.assert_series_equal(base.STICKY_FLOW5, base.STICKY_FLOW.rolling(5, min_periods=5).mean(),
                                    check_names=False)
-    pd.testing.assert_series_equal(base.STICKY_FLOW10, base.STICKY_FLOW.rolling(10, min_periods=10).mean(),
-                                   check_names=False)
 
 
 def test_extension_factor_subset_matches_full_computation():
@@ -398,7 +396,8 @@ def test_fixed_bh_preserves_unavailable_hypotheses(tmp_path):
     assert view.factor.tolist() == ['retained']
     assert view.q_primary.tolist() == [.06]
     assert pd.read_csv(tmp_path / 'ic.csv').factor.tolist() == ['retained']
-    pd.testing.assert_frame_equal(pd.read_csv(tmp_path / 'history/ic.csv'), full)
+    pd.testing.assert_frame_equal(pd.read_csv(tmp_path / 'full_ic.csv'), full)
+    assert not (tmp_path / 'history').exists()
 
 
 def test_imputation_comparison_uses_same_pairs_within_each_group():
@@ -464,3 +463,164 @@ def test_rank_composite_averages_percentile_ranks_on_common_names():
     combined = rank_composite(a, b)
     assert np.isnan(combined.loc[0, "y"])
     assert combined.loc[0, ["w", "x", "z"]].tolist() == pytest.approx([(1 / 3 + 1) / 2, (2 / 3 + 2 / 3) / 2, (1 + 1 / 3) / 2])
+
+
+def test_trailing_percentile_signal_excludes_today_and_needs_history():
+    from research.factors.member import trailing_percentile_signal
+
+    days = pd.bdate_range("2015-01-02", periods=8)
+    frame = pd.DataFrame({"A": [1., 2., 3., 4., np.nan, 2., 9., 0.]}, index=days)
+    out = trailing_percentile_signal(frame, window=4, min_history=3)["A"]
+    assert out.iloc[:3].isna().all()          # fewer than 3 prior values
+    assert out.iloc[3] == 1.0                  # 4 above all of 1, 2, 3
+    assert np.isnan(out.iloc[4])               # today missing
+    # Day 5 history is 2, 3, 4, NaN: 2 ties with one value -> p = 0.5 / 3.
+    assert out.iloc[5] == pytest.approx(2 * (0.5 / 3) - 1)
+    assert out.iloc[6] == 1.0 and out.iloc[7] == -1.0
+    changed = frame.copy()
+    changed.iloc[5:] = 100.
+    pd.testing.assert_series_equal(trailing_percentile_signal(changed, 4, 3)["A"].iloc[:5], out.iloc[:5])
+
+
+def test_timeseries_divergence_keeps_flow_only_against_price():
+    from research.factors.member import TS_DIV_DAYS, timeseries_factors
+
+    rng = np.random.default_rng(7)
+    days = pd.bdate_range("2014-01-02", periods=400)
+    identity = pd.DataFrame({"A": rng.normal(size=400)}, index=days)
+    flow = pd.DataFrame({"A": rng.normal(size=400)}, index=days)
+    ret1 = pd.DataFrame({"A": rng.normal(0, .01, size=400)}, index=days)
+    ret1.iloc[350, 0] = np.nan
+    out = timeseries_factors(identity, flow, ret1)
+    ret5 = np.expm1(np.log1p(ret1["A"]).rolling(TS_DIV_DAYS, min_periods=TS_DIV_DAYS).sum())
+    flow_signal, div = out["TS_FLOW5"]["A"], out["TS_FLOW_DIV"]["A"]
+    both = flow_signal.notna() & ret5.notna()
+    against = both & (np.sign(flow_signal) == -np.sign(ret5))
+    assert div[against].equals(flow_signal[against])
+    assert div[both & ~against].eq(0).all()
+    assert div[~both].isna().all()
+    assert div.iloc[350:350 + TS_DIV_DAYS].isna().all()
+    # Look-ahead: replacing data after a cut leaves every earlier signal unchanged.
+    cut = 300
+    later = {name: frame.copy() for name, frame in (("i", identity), ("f", flow), ("r", ret1))}
+    for frame in later.values():
+        frame.iloc[cut + 1:] = 0.5
+    moved = timeseries_factors(later["i"], later["f"], later["r"])
+    for name in out:
+        pd.testing.assert_frame_equal(moved[name].iloc[:cut + 1], out[name].iloc[:cut + 1])
+
+
+def test_sticky_flow_breadth_is_signed_and_requires_complete_expected_changes():
+    from research.factors.member import sticky_flow_breadth
+
+    days = pd.bdate_range("2020-01-02", periods=2)
+    seats = ["a", "b", "offlist"]
+    table = lambda rows: pd.DataFrame(rows, index=days, columns=seats)
+    tables = {
+        "L": table([[10., 20., np.nan], [10., 20., np.nan]]),
+        "S": table([[5., 15., np.nan], [5., 15., np.nan]]),
+        "V": table([[1., 1., np.nan], [1., 1., np.nan]]),
+        "dL": table([[1., 0., 100.], [1., 0., 100.]]),
+        "dS": table([[-1., 0., -100.], [np.nan, 0., -100.]]),
+        "ranked": pd.Series(True, index=days),
+    }
+    market = pd.DataFrame({"oi": 100., "volume": 1000.}, index=days)
+
+    breadth = sticky_flow_breadth(tables, market)
+    assert breadth.iloc[0] == pytest.approx(.5)
+    assert np.isnan(breadth.iloc[1])
+
+    neutral = {key: value.copy() for key, value in tables.items()}
+    neutral["dL"] = neutral["dL"].fillna(0.) * 0.
+    neutral["dS"] = neutral["dS"].fillna(0.) * 0.
+    assert sticky_flow_breadth(neutral, market).iloc[0] == 0.
+
+    one_sided = {key: value.copy() for key, value in tables.items()}
+    one_sided["S"] = one_sided["S"] * np.nan
+    one_sided["V"] = one_sided["V"] * np.nan
+    assert sticky_flow_breadth(one_sided, market).isna().all()
+
+
+def test_timeseries_flow_experiment_uses_fixed_windows_and_no_future_values():
+    from research.factors.member import timeseries_flow_experiment_factors
+
+    days = pd.bdate_range("2020-01-02", periods=40)
+    flow = pd.DataFrame({"A": np.arange(40, dtype=float)}, index=days)
+    breadth = pd.DataFrame({"A": np.tile([-1., 0., 1., 0.], 10)}, index=days)
+    signals = timeseries_flow_experiment_factors(flow, breadth, window=8, min_history=4)
+
+    assert signals["TS_FLOW_ACCEL"].iloc[:23].isna().all().all()
+    assert signals["TS_FLOW_ACCEL"].iloc[23, 0] == pytest.approx(0.)
+    assert signals["TS_FLOW_BREADTH"].iloc[:4].isna().all().all()
+    assert signals["TS_FLOW_BREADTH"].iloc[4:].notna().all().all()
+
+    cut = 30
+    changed_flow = flow.copy()
+    changed_breadth = breadth.copy()
+    changed_flow.iloc[cut + 1:] = -100.
+    changed_breadth.iloc[cut + 1:] = 100.
+    changed = timeseries_flow_experiment_factors(changed_flow, changed_breadth, window=8, min_history=4)
+    for name in signals:
+        pd.testing.assert_frame_equal(signals[name].iloc[:cut + 1], changed[name].iloc[:cut + 1])
+
+
+def test_ols_hac_intercept_only_matches_mean_inference():
+    from research.ic.statistics import mean_inference, ols_hac
+
+    rng = np.random.default_rng(3)
+    y = pd.Series(rng.normal(.001, .01, 500)).cumsum().diff().fillna(0)
+    empty = pd.DataFrame(index=y.index)
+    fit = ols_hac(y, empty, 20)
+    stats = mean_inference(y, 20)
+    assert fit.loc["const", "coef"] == pytest.approx(stats["mean_ic"])
+    assert fit.loc["const", "se"] == pytest.approx(stats["hac_se"])
+    x = pd.DataFrame({"m": rng.normal(size=500)}, index=y.index)
+    beta = ols_hac(2 * x["m"] + .5, x, 5)
+    assert beta.loc["m", "coef"] == pytest.approx(2) and beta.loc["const", "coef"] == pytest.approx(.5)
+
+
+def test_economic_bridge_runs_without_a_settings_file(tmp_path, monkeypatch):
+    from research.member import economic_bridge as M
+
+    out = tmp_path / "fresh"
+    monkeypatch.setattr(M, "OUT", out)
+
+    def build(jobs):
+        assert out.is_dir()
+        assert not list(out.iterdir())
+        raise RuntimeError("synthetic builder reached")
+
+    monkeypatch.setattr(M, "build_inputs", build)
+    with pytest.raises(RuntimeError, match="synthetic builder reached"):
+        M.run(1)
+
+
+def test_economic_signals_keep_neutral_zero_and_require_common_known_states():
+    from research.member.economic_bridge import economic_signals
+
+    dates = pd.bdate_range("2018-01-02", periods=40)
+    identity = pd.DataFrame(.8, index=dates, columns=["A", "B"])
+    raw_breadth = identity * 0 + 1.
+    ret = identity * 0
+    raw_breadth.iloc[-2, 0] = -1.
+    raw_breadth.iloc[-3, 0] = 0.
+    raw_breadth.iloc[-1, 0] = np.nan
+    identity.iloc[-1, 1] = np.nan
+    scores, common, vol = economic_signals(identity, raw_breadth, ret)
+    assert scores["EB_ID_BREADTH"].iloc[-3:-1, 0].eq(0).all()
+    assert scores["EB_ID_LINEAR"].iloc[-2, 0] == .8
+    assert scores["EB_ID_BREADTH"].iloc[-4, 0] == .8
+    assert not common.iloc[-1].any()
+    assert all(x.iloc[-1].isna().all() for x in scores.values())
+    assert not common.iloc[:19].any().any()
+    assert vol.iloc[-1, 1] == .005
+    assert economic_signals(-identity, -raw_breadth, ret)[0]["EB_ID_BREADTH"].iloc[-4, 0] == -.8
+
+
+def test_breadth_research_rejects_holdout_before_transformations():
+    from research.member.economic_bridge import economic_signals
+    from src.config import HoldoutViolation
+
+    frame = pd.DataFrame({"A": [1.]}, index=pd.to_datetime(["2022-01-04"]))
+    with pytest.raises(HoldoutViolation):
+        economic_signals(frame, frame, frame)

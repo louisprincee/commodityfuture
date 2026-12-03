@@ -6,7 +6,7 @@ import pytest
 from backtest import engine as P
 
 
-def test_only_four_active_strategies_are_registered_and_continuous_results_use_date_folder():
+def test_registered_strategies_and_continuous_date_folder():
     assert set(P.MODULES) == {"sticky_net", "persist_identity", "persist_identity_flow_veto", "sticky_basis_skew"}
     assert P.COMPARED == ["sticky_net", "persist_identity", "persist_identity_flow_veto"]
     assert P.RESEARCH_ONLY == set()
@@ -85,7 +85,7 @@ def test_historical_fee_supplement_stays_inside_sourced_interval():
     assert carried.loc[("CU1112", dates[-1]), "open_commission"] == .0002
 
 def test_early_account_starts_flat_and_trades_close_signal_at_next_open():
-    from costs import Quote
+    from src.costs import Quote
 
     dates = pd.to_datetime(["2010-12-31", "2011-01-04", "2011-01-05", "2011-01-06"])
     weights = pd.DataFrame({"A": [.9, .1, .1, .1]}, index=dates)
@@ -128,7 +128,7 @@ def test_summary_uses_equity_drawdown_and_backtest_sortino():
 
 def test_execution_roll_closes_old_and_opens_new_with_separate_fees():
     from backtest.engine import simulate
-    from costs import Quote
+    from src.costs import Quote
 
     dates = pd.date_range("2021-12-27", periods=4)
     calls = {"A": "A2201", "B": "A2205"}
@@ -149,7 +149,7 @@ def test_execution_roll_closes_old_and_opens_new_with_separate_fees():
 
 def test_missing_quotes_retain_unresolved_positions_without_inventing_a_close():
     from backtest.engine import simulate
-    from costs import Quote
+    from src.costs import Quote
 
     dates = pd.bdate_range("2021-12-01", periods=5)
     contracts = pd.DataFrame({"A": ["A2201"] * 2 + ["A2205"] * 3}, index=dates)
@@ -192,7 +192,7 @@ def test_missing_quotes_retain_unresolved_positions_without_inventing_a_close():
 
 def test_zero_client_limit_stops_opening_without_bypassing_close_capacity():
     from backtest.engine import simulate
-    from costs import Quote
+    from src.costs import Quote
 
     dates = pd.bdate_range("2022-05-09", periods=4)
     contracts = pd.DataFrame(
@@ -232,7 +232,7 @@ def test_zero_client_limit_stops_opening_without_bypassing_close_capacity():
 
 def test_blocked_opening_still_reduces_excess_inventory_when_closing_is_possible():
     from backtest.engine import simulate
-    from costs import Quote
+    from src.costs import Quote
 
     dates = pd.bdate_range("2021-03-01", periods=5)
     contracts = pd.DataFrame({"A": ["A2109"] * len(dates)}, index=dates)
@@ -264,7 +264,7 @@ def test_blocked_opening_still_reduces_excess_inventory_when_closing_is_possible
 
 def test_execution_carries_old_contract_if_a_sell_is_blocked_at_limit_down():
     from backtest.engine import simulate
-    from costs import Quote
+    from src.costs import Quote
 
     days = pd.date_range("2021-12-27", periods=4)
     principal = pd.DataFrame({"A": ["A2201", "A2201", "A2205", "A2205"]}, index=days)
@@ -281,18 +281,21 @@ def test_execution_carries_old_contract_if_a_sell_is_blocked_at_limit_down():
     assert daily.iloc[-1]["open_contracts"] == 0
 
 
-def test_execution_rebalances_integer_lots_and_reconciles_equity():
+@pytest.mark.parametrize("side", [1, -1])
+def test_execution_rebalances_integer_lots_and_reconciles_equity(side):
     from backtest.engine import simulate
-    from costs import Quote
+    from src.costs import Quote
 
     dates = pd.bdate_range("2021-12-01", periods=4)
     contracts = pd.DataFrame({"A": "A2201"}, index=dates)
-    weights = pd.DataFrame({"A": [.05, .05, 0., 0.]}, index=dates)
+    weights = pd.DataFrame({"A": [.05*side, .05*side, 0., 0.]}, index=dates)
     market = {date: {"A2201": Quote(price, price, 10, 1, .15, .15, True, 2, 3, 1, 10000, 10000)}
               for date, price in zip(dates, [100, 100, 122, 125])}
     daily, fills = simulate(weights, contracts, market, dates[0], capital=100_000,
                             neutral=False, non_delivery=False)
-    assert fills.trade_lots.tolist() == [5, -1, -4]
+    assert fills.trade_lots.tolist() == [5*side, -side, -4*side]
+    assert daily.gross_long_pnl.sum() == pytest.approx(1220 if side > 0 else 0)
+    assert daily.gross_short_pnl.sum() == pytest.approx(-1220 if side < 0 else 0)
     assert daily.equity.iloc[-1] == pytest.approx(
         100_000 + daily.gross_pnl.sum() - daily.fees.sum() - daily.slippage.sum()
     )
@@ -300,7 +303,7 @@ def test_execution_rebalances_integer_lots_and_reconciles_equity():
 
 @pytest.mark.parametrize("limit_state", ["available", "missing", "nonpositive"])
 def test_load_market_datetime_resolution_and_missing_limit_entry_guard(tmp_path, monkeypatch, limit_state):
-    from costs import load_market
+    from src.costs import load_market
 
     monkeypatch.setattr(P.C, "CONFIG_DIR", tmp_path)
 
@@ -359,7 +362,7 @@ def test_load_market_datetime_resolution_and_missing_limit_entry_guard(tmp_path,
 
 def test_simulate_margin_cap():
     from backtest.engine import simulate
-    from costs import Quote
+    from src.costs import Quote
 
     dates = pd.bdate_range("2021-12-01", periods=3)
     contracts = pd.DataFrame({"A": "A2201"}, index=dates)
@@ -390,7 +393,7 @@ def test_oos_fee_fallback_reaches_back_to_research_rows():
 
 @pytest.mark.parametrize("blocked", [None, "price_limit", "missing_limits"])
 def test_non_delivery_exit_respects_capacity_and_fails_if_untradeable(blocked):
-    from costs import Quote
+    from src.costs import Quote
 
     dates = pd.bdate_range("2016-03-01", "2016-04-08")
     contract = "AA1604"
@@ -422,7 +425,7 @@ def test_non_delivery_exit_respects_capacity_and_fails_if_untradeable(blocked):
 
 
 def test_contract_specifications_do_not_depend_on_commission_history(tmp_path, monkeypatch):
-    from costs import load_market
+    from src.costs import load_market
 
     monkeypatch.setattr(P.C, "CONFIG_DIR", tmp_path)
 
@@ -483,7 +486,7 @@ def test_engine_research_window_uses_2010_warmup_and_preserves_legacy(monkeypatc
     got_panel, _, _, start, _, data_partition, _ = P._partition_inputs("research")
     assert start == P.BACKTEST_START == pd.Timestamp("2011-01-04")
     assert data_partition == "research"
-    assert seen["span"] == "research" and seen["kw"] == {"for_execution": True}
+    assert seen["span"] == "research" and seen["kw"] == {}
     assert got_panel["date"].min() == P.WARMUP_START
 
     _, _, _, legacy_start, _, legacy_part, _ = P._partition_inputs("legacy_research")

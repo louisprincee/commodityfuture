@@ -1,5 +1,5 @@
 """当前粘性净多、持仓流与身份因子研究（2011–2021，2010 预热）。
-完整原检验族保存在 history/，活跃表格和图形仅展示保留因子。
+完整检验族保存为 full_*.csv，报告表格和图形仅展示保留因子。
 
 规格、符号与检验族在看到结果之前写入 PROTOCOL。只计算因子与 IC，不构造仓位。
 """
@@ -16,7 +16,7 @@ from joblib import Parallel, delayed
 from src import config as C
 from src import data as D
 from research.factors.member import (
-    CROWDING_META, EXTENSION_META, FOLLOWUP_META, extension_factors, market_inputs, member_tables, rank_composite,
+    CROWDING_META, EXTENSION_META, FOLLOWUP_META, extension_factors, market_inputs, member_tables,
 )
 from research.ic.statistics import fixed_bh, mean_inference, rank_corr, rank_residual
 from research.ic.study import forward_returns, return_matrix
@@ -27,18 +27,6 @@ from research.member.review import (
 )
 
 OUT_NAME = "member_extensions"
-SMOOTHING_PROTOCOL = {
-    "declared": "2026-11-26, before the newly requested 10-day smoothing results",
-    "window": "2011-01-04..2021-12-31; 2010 warm-up; research only; no OOS access",
-    "sample": "Same finite STICKY_PERSIST_IDENTITY, STICKY_FLOW5 and STICKY_FLOW10 sample for all comparisons",
-    "factors": "FLOW5/FLOW10: trailing arithmetic means, all 5/10 observations valid; identity unchanged; signs +1",
-    "composites": "Each flow percentile rank plus identity percentile rank, fixed equal 1:1 weights",
-    "ic_families": "Separate flow and composite families, two candidates each: primary full-period h10 XS; full 1/5/10/20 horizons, three periods, all XS and per-symbol TS; identity reference only",
-    "paired_ic": "Single primary: full-period h10 IC COMBO10 minus COMBO5; HAC20; remaining periods/horizons descriptive",
-    "accounts": "IDENTITY_MATCHED, IDENTITY_FLOW5, IDENTITY_FLOW10; tails 10%, minimum 8, holding 10 sessions; unchanged execution and costs",
-    "account_primary": "One paired full-period net daily return: IDENTITY_FLOW10 minus IDENTITY_FLOW5, one tick, two-sided HAC20, alpha=.05; two ticks saved only",
-    "selection": "Exploratory after prior research and OOS were seen; no window selection from OOS",
-}
 BASELINE = "STICKY_NET_SHARE"
 BASELINE_META = {BASELINE: {"family": "baseline", "sign": 1, "description": "Original sticky net share."}}
 PROTOCOL = {
@@ -65,23 +53,6 @@ FOLLOWUP_PROTOCOL = {
     "exploratory": True,
     "factors": {name: meta["description"] for name, meta in FOLLOWUP_META.items()},
 }
-COMBO = "STICKY_PI_FLOW"
-COMBO_PARTS = ("STICKY_PERSIST_IDENTITY", "STICKY_FLOW5")
-COMBO_META = {
-    COMBO: {"family": "combo", "sign": 1,
-            "description": "Equal-weight mean of cross-sectional percentile ranks of STICKY_PERSIST_IDENTITY and STICKY_FLOW5."},
-    **{name: {**FOLLOWUP_META[name], "family": "reference"} for name in COMBO_PARTS},
-}
-COMBO_PROTOCOL = {
-    "declared": "2026-11-26, after the follow-up IC and account results showed sub-period complementarity, "
-                "before any combination result was computed",
-    "window": PROTOCOL["window"],
-    "combo_rule": COMBO_META[COMBO]["description"] + " Fixed 1:1 weights, no optimisation.",
-    "combo_primary": "STICKY_PI_FLOW full-period h10 cross-sectional IC (single test)",
-    "combo_secondary": "HAC paired daily h10 IC differences STICKY_PI_FLOW minus each component, 3 periods; "
-                       "daily IC correlation and mean cross-sectional factor correlation of the components",
-    "exploratory": True,
-}
 FOLLOWUP_SERIES = (
     (BASELINE, "原粘性净多（基线）", "#7a8a96"),
     ("STICKY_PERSIST_IDENTITY", "持久长期粘性身份", "#B76569"),
@@ -94,22 +65,23 @@ EXTENSION_SERIES = (
 )
 
 
-def build_inputs(jobs: int, extra_names: tuple[str, ...] = ()):
+def build_inputs(jobs: int):
     panel = D.load_panel()
     C.assert_no_holdout_dates(panel.date, "扩展研究面板")
     panel = panel.loc[panel.symbol.isin(C.COMMODITY_SYMBOLS)].sort_values(["date", "symbol"])
     eligible, dominant = D.member_universe(panel, pd.Timestamp(START), "research")
-    bars = D.load_contracts("research", for_execution=True)
+    bars = D.load_contracts("research")
     returns = return_matrix(dominant, bars.set_index(["contract", "date"])["open"])
+
+    names = [BASELINE, *EXTENSION_META, *CROWDING_META, *FOLLOWUP_META]
 
     def one(symbol):
         tables = member_tables(symbol, eligible.index, top20=True, partition="research")
         market = market_inputs(panel, symbol).reindex(eligible.index)
-        return extension_factors(tables, market, returns[symbol])
+        return extension_factors(tables, market, returns[symbol], names=tuple(names))
 
     symbols = list(eligible.columns)
     parts = Parallel(n_jobs=jobs, prefer="threads")(delayed(one)(s) for s in symbols)
-    names = [BASELINE, *EXTENSION_META, *CROWDING_META, *FOLLOWUP_META, *extra_names]
     scores = {name: pd.DataFrame({s: part[name] for s, part in zip(symbols, parts)}, index=eligible.index)
               .where(eligible).loc[START:END] for name in names}
     labels = {h: forward_returns(returns, h).reindex_like(scores[BASELINE]) for h in HORIZONS}
@@ -133,28 +105,6 @@ def residual_incremental(scores: dict[str, pd.DataFrame], labels: dict[int, pd.D
     result["q_primary"] = fixed_bh(result.loc[primary, "p"]).reindex(result.index)
     result["q_all"] = fixed_bh(result.p)
     return result
-
-
-def combo_diagnostics(scores: dict[str, pd.DataFrame], daily: pd.DataFrame) -> pd.DataFrame:
-    """两成分的互补程度与组合相对各成分的配对 IC 差。"""
-    rows = []
-    left, right = COMBO_PARTS
-    factor_corr, _ = rank_corr(scores[left], scores[right], MIN_NAMES)
-    for period, (start, end) in PERIODS.items():
-        rows.append(dict(statistic="cross_sectional_factor_corr", horizon=np.nan, period=period,
-                         value=factor_corr.loc[start:end].mean()))
-    for h in HORIZONS:
-        matrix = daily.loc[daily.horizon.eq(h) & daily.period.eq("2011-2021")].pivot(
-            index="date", columns="factor", values="ic")
-        for period, (start, end) in PERIODS.items():
-            part = matrix.loc[start:end]
-            rows.append(dict(statistic="daily_ic_corr", horizon=h, period=period,
-                             value=part[left].corr(part[right])))
-            for other in COMBO_PARTS:
-                stats = mean_inference(part[COMBO] - part[other], max(20, 2 * h), MIN_DAYS)
-                rows.append(dict(statistic=f"ic_gain_vs_{other}", horizon=h, period=period,
-                                 value=stats.pop("mean_ic"), **stats))
-    return pd.DataFrame(rows)
 
 
 def timeseries_summary(ts: pd.DataFrame) -> pd.DataFrame:
@@ -234,8 +184,6 @@ def run(out: Path, jobs: int = 8) -> None:
     C.assert_research_only(out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "protocol.json").write_text(json.dumps(PROTOCOL, ensure_ascii=False, indent=2))
-    history = out / "history"
-    history.mkdir(parents=True, exist_ok=True)
     scores, labels = build_inputs(jobs)
 
     extension = {name: scores[name] for name in (BASELINE, *EXTENSION_META)}
@@ -251,10 +199,10 @@ def run(out: Path, jobs: int = 8) -> None:
     crowd = {name: scores[name] for name in CROWDING_META}
     c_summary, c_daily, c_ts = evaluate_factors(crowd, {h: labels[h] for h in (1, 5)}, CROWDING_META)
     c_ts_summary = timeseries_summary(c_ts)
-    c_summary.to_csv(history / "crowding_ic.csv", index=False)
-    c_ts.to_csv(history / "crowding_timeseries_ic.csv", index=False)
-    c_ts_summary.to_csv(history / "crowding_timeseries_summary.csv", index=False)
-    plot_crowding_ic(c_daily, c_summary, c_ts_summary, history / "crowding_ic.png")
+    c_summary.to_csv(out / "crowding_ic.csv", index=False)
+    c_ts.to_csv(out / "crowding_timeseries_ic.csv", index=False)
+    c_ts_summary.to_csv(out / "crowding_timeseries_summary.csv", index=False)
+    plot_crowding_ic(c_daily, c_summary, c_ts_summary, out / "crowding_ic.png")
 
     (out / "followup_protocol.json").write_text(json.dumps(FOLLOWUP_PROTOCOL, ensure_ascii=False, indent=2))
     followup = {name: scores[name] for name in (BASELINE, *FOLLOWUP_META)}
@@ -266,64 +214,16 @@ def run(out: Path, jobs: int = 8) -> None:
     plot_redefinition_ic(f_daily, f_summary, out / "followup_ic.png", series=FOLLOWUP_SERIES,
                          title="持久长期粘性身份与持仓流 · 2011–2021", bar_legend="upper right")
 
-    (history / "combo_protocol.json").write_text(json.dumps(COMBO_PROTOCOL, ensure_ascii=False, indent=2))
-    combo = {BASELINE: scores[BASELINE], **{name: scores[name] for name in COMBO_PARTS},
-             COMBO: rank_composite(*(scores[name] for name in COMBO_PARTS))}
-    k_summary, k_daily, k_ts = evaluate_factors(combo, labels, {**BASELINE_META, **COMBO_META})
-    k_summary.to_csv(history / "combo_ic.csv", index=False)
-    k_ts.to_csv(history / "combo_timeseries_ic.csv", index=False)
-    timeseries_summary(k_ts).to_csv(history / "combo_timeseries_summary.csv", index=False)
-    diagnostics = combo_diagnostics(combo, k_daily)
-    diagnostics.to_csv(history / "combo_diagnostics.csv", index=False)
-
     columns = ["factor", "horizon", "mean_ic", "p", "q_primary", "q_all", "days"]
     for table in (summary, f_summary):
         print(table.loc[table.period.eq("2011-2021") & table.horizon.eq(10), columns].round(5).to_string(index=False))
 
 
-def run_smoothing_study(out: Path, jobs: int) -> None:
-    """仅研究预测内容；共同样本和检验族固定，不构造仓位。"""
-    C.assert_research_only(out)
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "protocol.json").write_text(json.dumps(SMOOTHING_PROTOCOL, ensure_ascii=False, indent=2))
-    scores, labels = build_inputs(jobs, extra_names=("STICKY_FLOW10",))
-    parts = ("STICKY_PERSIST_IDENTITY", "STICKY_FLOW5", "STICKY_FLOW10")
-    common = np.logical_and.reduce([np.isfinite(scores[name]) for name in parts])
-    matched = {name: scores[name].where(common) for name in parts}
-    matched["STICKY_PI_FLOW5"] = rank_composite(matched[parts[0]], matched[parts[1]])
-    matched["STICKY_PI_FLOW10"] = rank_composite(matched[parts[0]], matched[parts[2]])
-    metadata = {name: dict(sign=1, family="reference" if name == parts[0] else
-                           "combo_smoothing" if name.startswith("STICKY_PI_") else "flow_smoothing")
-                for name in matched}
-    summary, daily, ts = evaluate_factors(matched, labels, metadata)
-    summary.to_csv(out / "factor_ic.csv", index=False)
-    ts.to_csv(out / "timeseries_ic.csv", index=False)
-    rows = []
-    for h in HORIZONS:
-        for period in PERIODS:
-            part = daily.loc[daily.horizon.eq(h) & daily.period.eq(period)].pivot(
-                index="date", columns="factor", values="ic")
-            stats = mean_inference(part.STICKY_PI_FLOW10 - part.STICKY_PI_FLOW5, max(20, 2 * h), MIN_DAYS)
-            rows.append(dict(horizon=h, period=period, primary=(h == 10 and period == "2011-2021"), **stats))
-    pd.DataFrame(rows).to_csv(out / "paired_ic_gain.csv", index=False)
-    series = ((parts[0], "身份（同样本）", "#7a8a96"),
-              ("STICKY_PI_FLOW5", "身份 + 5 日流", "#B76569"),
-              ("STICKY_PI_FLOW10", "身份 + 10 日流", "#147D89"))
-    plot_redefinition_ic(daily, summary, out / "comparison.png", series=series,
-                         title="身份 + 持仓流平滑窗口 · 研究期 5 日 / 10 日同样本探索")
-    print(summary.loc[summary.period.eq("2011-2021") & summary.horizon.eq(10),
-                      ["factor", "mean_ic", "p", "q_primary", "days"]].to_string(index=False))
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", type=int, default=8)
-    parser.add_argument("--flow-smoothing", action="store_true", help="独立的研究期 5/10 日同样本比较")
     args = parser.parse_args()
-    if args.flow_smoothing:
-        run_smoothing_study(C.study_dir("member_flow_smoothing"), args.jobs)
-    else:
-        run(C.study_dir(OUT_NAME), args.jobs)
+    run(C.study_dir(OUT_NAME), args.jobs)
 
 
 if __name__ == "__main__":

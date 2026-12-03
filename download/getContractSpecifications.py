@@ -101,7 +101,7 @@ def main():
         print(f"合约乘数 {count} 条写入 {path}")
         return 0
     spans = contract_spans(args.partition, args.start_date, args.end_date)
-    bars = D.load_contracts(args.partition, for_execution=True)[["contract", "date"]]
+    bars = D.load_contracts(args.partition)[["contract", "date"]]
     bars = bars.loc[bars.date.between(pd.Timestamp(args.start_date), pd.Timestamp(args.end_date))]
     days_by_contract = bars.groupby("contract").date
     credentials = rqdata_credentials()

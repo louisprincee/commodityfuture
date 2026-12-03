@@ -62,7 +62,6 @@ def test_cohorts_average_opposing_signals_and_expire_at_both_horizons(monkeypatc
 
 def test_early_sticky_targets_keep_full_2010_feature_warmup_but_no_prior_cohorts(monkeypatch):
     from research.factors import member as M
-    from research.member import complementarity as legacy
     from strategies.member import sticky_net
     from strategies.common import HORIZON
 
@@ -85,17 +84,13 @@ def test_early_sticky_targets_keep_full_2010_feature_warmup_but_no_prior_cohorts
                 "ranked": pd.Series(True, index=requested_dates)}
 
     monkeypatch.setattr(M, "member_tables", tables)
-    monkeypatch.setattr(legacy, "member_tables", tables)
     targets = sticky_net.build_targets(panel, pd.DataFrame(), start, "research", 1)
     assert targets.weights.index.min() == start
     assert targets.weights.loc[start].abs().sum() == pytest.approx(1 / HORIZON)
-    historical, _, _ = legacy.load_seat_inputs(panel, 1, partition="research")
-    assert historical.index.min() == pd.Timestamp("2016-01-04")
 
 
-def test_sticky_factor_loader_matches_historical_inputs_and_rejects_sealed_dates(monkeypatch):
+def test_sticky_factor_loader_masks_missing_inputs_and_rejects_sealed_dates(monkeypatch):
     from research.factors import member as M
-    from research.member import complementarity as legacy
 
     dates = pd.bdate_range("2010-12-30", periods=6)
     panel = pd.DataFrame({"date": dates, "symbol": "AL", "volume_total": [100., 100., 0., 100., 100., 100.],
@@ -113,12 +108,11 @@ def test_sticky_factor_loader_matches_historical_inputs_and_rejects_sealed_dates
                 "ranked": pd.Series([True, True, True, True, False, True], index=dates)}
 
     monkeypatch.setattr(M, "member_tables", tables)
-    monkeypatch.setattr(legacy, "member_tables", tables)
     start = dates[1]
     sticky, dominant = M.load_sticky_inputs(panel, start, "research", 1)
-    old_sticky, _, old_dominant = legacy.load_seat_inputs(panel, 1, partition="research", start=start)
-    pd.testing.assert_frame_equal(sticky, old_sticky, check_names=False, check_freq=False)
-    pd.testing.assert_frame_equal(dominant, old_dominant)
+    assert dominant.index.equals(dates)
+    assert dominant.columns.tolist() == ["AL"]
+    assert dominant.iloc[:, 0].eq("AL1105").all()
     assert sticky.index.min() == start
     assert sticky.iloc[:, 0].tolist()[0] == pytest.approx(7 / 13)
     assert sticky.iloc[1:4, 0].isna().all()
@@ -127,22 +121,10 @@ def test_sticky_factor_loader_matches_historical_inputs_and_rejects_sealed_dates
         M.load_sticky_inputs(panel.assign(date=pd.date_range("2022-01-04", periods=6)), start, "research", 1)
 
 
-def test_gate_without_veto_or_buffer_equals_tail_weights():
-    from strategies.common import gate_weights
-    from strategies.common import tail_weights
-
-    rng = np.random.default_rng(0)
-    dates = pd.bdate_range("2012-01-02", periods=40)
-    names = [f"A{i:02d}" for i in range(25)]
-    score = pd.DataFrame(rng.normal(size=(40, 25)), index=dates, columns=names)
-    score.iloc[3, :20] = np.nan
-    flow = pd.DataFrame(rng.normal(size=(40, 25)), index=dates, columns=names)
-    pd.testing.assert_frame_equal(gate_weights(score, flow, veto=False, buffer=False),
-                                  tail_weights(score), check_dtype=False)
 
 
 def test_gate_veto_drops_adverse_flow_and_ignores_missing_flow():
-    from strategies.common import gate_weights
+    from strategies.common import veto_weights
 
     names = [f"A{i:02d}" for i in range(20)]
     day = pd.bdate_range("2012-01-02", periods=1)
@@ -150,28 +132,9 @@ def test_gate_veto_drops_adverse_flow_and_ignores_missing_flow():
     flow = pd.DataFrame([np.arange(20.)], index=day, columns=names)
     flow["A19"] = 0.0     # best identity, flow in the bottom 20%: vetoed long
     flow["A00"] = 100.0   # worst identity, flow in the top 20%: vetoed short
-    w = gate_weights(score, flow, veto=True, buffer=False).iloc[0]
+    w = veto_weights(score, flow).iloc[0]
     assert w.loc[w.gt(0)].index.tolist() == ["A18"]
     assert w.loc[w.lt(0)].index.tolist() == ["A01"]
     flow.loc[:, ["A19", "A00"]] = np.nan
-    w = gate_weights(score, flow, veto=True, buffer=False).iloc[0]
+    w = veto_weights(score, flow).iloc[0]
     assert w.loc[w.gt(0)].index.tolist() == ["A18", "A19"]
-
-
-def test_gate_buffer_keeps_incumbent_inside_band_of_expiring_cohort():
-    from strategies.common import gate_weights
-
-    names = [f"A{i:02d}" for i in range(20)]
-    days = pd.bdate_range("2012-01-02", periods=12)
-    base = np.arange(20.)
-    rows = np.tile(base, (12, 1))
-    # Day 10: A19 falls to fourth (inside the 20% band of 4, outside the 10% tail of 2).
-    rows[10] = base
-    rows[10, 19], rows[10, 16] = 16.0, 19.0
-    score = pd.DataFrame(rows, index=days, columns=names)
-    flow = pd.DataFrame(1.0, index=days, columns=names)
-    plain = gate_weights(score, flow, veto=False, buffer=False).iloc[10]
-    kept = gate_weights(score, flow, veto=False, buffer=True).iloc[10]
-    assert plain.loc[plain.gt(0)].index.tolist() == ["A16", "A18"]
-    assert sorted(kept.loc[kept.gt(0)].index) == ["A18", "A19"]
-    assert kept.gt(0).sum() == 2

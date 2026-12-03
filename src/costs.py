@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import floor, isfinite
+from math import isfinite
 from pathlib import Path
 
 import numpy as np
@@ -51,8 +51,6 @@ class Quote:
                 or (delta < 0 and self.limit_down > 0 and self.open <= self.limit_down + 1e-8))
 
 
-def _positive_int(value, default):
-    return max(1, floor(value)) if np.isfinite(value) and value > 0 else default
 
 
 def fill_historical_fees(bars: pd.DataFrame, rules: pd.DataFrame) -> pd.DataFrame:
@@ -110,7 +108,7 @@ def carry_forward_fees(bars: pd.DataFrame) -> pd.DataFrame:
 
 
 def _load_parameter_folder(folder: Path, names: set[str], partition: str, check_dates, what: str) -> pd.DataFrame | None:
-    """读取执行参数子目录（合并 Parquet 缓存，源 .pkl 变动自动重算）并按合约过滤。"""
+    """合并源 .pkl 并按合约过滤，同一进程复用合并结果。"""
     def _build(entries):
         parts = []
         for entry in entries:
@@ -124,8 +122,8 @@ def _load_parameter_folder(folder: Path, names: set[str], partition: str, check_
                 parts.append(table)
         return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
 
-    full = C.cached_directory_parquet(
-        folder, partition, f"exec_{folder.name}",
+    full = C.cached_pickle_directory(
+        folder, partition,
         guard_fn=C.assert_research_only if partition == "research" else None,
         build_fn=_build,
     )

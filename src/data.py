@@ -38,13 +38,12 @@ def to_single_sided(frame: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def load_contracts(partition: str = "research", *, for_execution: bool = False) -> pd.DataFrame:
+def load_contracts(partition: str = "research") -> pd.DataFrame:
     """全部商品合约日行情，长表：contract、date、symbol 与价格/量/持仓字段。
 
     成交量、成交额与持仓量统一为单边口径。更名前合约保留到自身最后一条行情，
     品种标签改为后继代码；合约代码仍是交易所当时的代码。
     """
-    del for_execution
     root = external_root(partition) / "contracts"
     _guard(root, partition)
 
@@ -67,8 +66,8 @@ def load_contracts(partition: str = "research", *, for_execution: bool = False) 
         out = to_single_sided(out)
         return out.sort_values(["symbol", "contract", "date"], kind="mergesort").reset_index(drop=True)
 
-    result = C.cached_directory_parquet(
-        root, partition, "daily_contracts",
+    result = C.cached_pickle_directory(
+        root, partition,
         guard_fn=(lambda p: _guard(p, partition)) if partition == "research" else None,
         build_fn=_build,
     )
@@ -99,12 +98,11 @@ def legacy_successor_symbols() -> list[str]:
     return sorted({new for new, _ in LEGACY_UNDERLYING.values()})
 
 
-def apply_legacy_contracts(frame: pd.DataFrame, *, for_execution: bool = False) -> pd.DataFrame:
+def apply_legacy_contracts(frame: pd.DataFrame) -> pd.DataFrame:
     """统一品种标签，并保留旧合约直到它自己的行情结束。
 
-    研究面板和执行行情使用同一规则。``for_execution`` 只保留给既有调用。
+    研究面板和执行行情使用同一规则。
     """
-    del for_execution
     if frame.empty or not frame["symbol"].isin(LEGACY_UNDERLYING).any():
         return frame
     kept = [frame.loc[~frame["symbol"].isin(LEGACY_UNDERLYING)]]
@@ -631,14 +629,14 @@ def load_panel() -> pd.DataFrame:
     return panel
 
 
-def load_contracts_span(partition: str = "research", *, for_execution: bool = False) -> pd.DataFrame:
+def load_contracts_span(partition: str = "research") -> pd.DataFrame:
     """研究期只读研究分区。样本外评价把研究期合约接到样本外之前，供滚动窗口预热。"""
     if partition == "research":
-        return load_contracts("research", for_execution=for_execution)
+        return load_contracts("research")
     if partition != "oos":
         raise ValueError(f"未知分区 {partition}")
-    research = load_contracts("research", for_execution=for_execution)
-    oos = load_contracts("oos", for_execution=for_execution)
+    research = load_contracts("research")
+    oos = load_contracts("oos")
     out = pd.concat([research, oos], ignore_index=True)
     if out.duplicated(["contract", "date"]).any():
         raise ValueError("合约日行情在研究期与样本外分区重复")

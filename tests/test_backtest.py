@@ -7,9 +7,17 @@ from backtest import engine as P
 
 
 def test_registered_strategies_and_continuous_date_folder():
-    assert set(P.MODULES) == {"sticky_net", "persist_identity", "persist_identity_flow_veto", "sticky_basis_skew"}
+    assert set(P.MODULES) == {
+        "sticky_net", "persist_identity", "persist_identity_flow_veto", "sticky_basis_skew",
+        "ts_id_breadth_10d", "ts_id_breadth_active_10d",
+        "ts_trend_breadth_10d", "ts_trend_breadth_active_10d",
+    }
     assert P.COMPARED == ["sticky_net", "persist_identity", "persist_identity_flow_veto"]
-    assert P.RESEARCH_ONLY == set()
+    assert P.RESEARCH_ONLY == {
+        "ts_id_breadth_10d",
+        "ts_trend_breadth_10d",
+        "ts_trend_breadth_active_10d",
+    }
     assert P.partition_directory_name("combined") == "2011-2025"
     assert P.partition_directory_name("research") == "research"
 
@@ -514,3 +522,51 @@ def test_research_only_strategy_never_reaches_oos(monkeypatch):
     assert all(sealed not in names for _, names in seen)
     assert ("oos", ["sticky_net", "persist_identity"]) in seen
     assert ("combined", ["sticky_net", "persist_identity"]) in seen
+
+
+def test_directional_member_ts_uses_2x_target_multiplier_and_name_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(P.C, "RUNS_DIR", tmp_path)
+    dates = pd.bdate_range("2011-01-04", periods=3)
+    weights = pd.DataFrame({"CU": [0.10, 0.10, 0.10], "RB": [0.05, 0.05, 0.05]}, index=dates)
+    dominant = pd.DataFrame({"CU": "CU1105", "RB": "RB1105"}, index=dates)
+    targets = P.Targets(weights, dominant)
+    seen = {}
+
+    def fake_sim(sim_weights, contracts, market, start, *, neutral, slippage_ticks, name_cap):
+        seen["neutral"] = neutral
+        seen["name_cap"] = name_cap
+        seen["scaled"] = sim_weights.copy()
+        ledger = pd.DataFrame({
+            "equity": [P.CAPITAL_CNY] * 3,
+            "return": [0.0, 0.01, 0.0],
+            "turnover": [0.0, 0.1, 0.0],
+            "gross_pnl": [0.0, 1e5, 0.0],
+            "fees": [0.0, 100.0, 0.0],
+            "slippage": [0.0, 200.0, 0.0],
+            "gross_notional": [0.0, 0.3 * P.CAPITAL_CNY, 0.3 * P.CAPITAL_CNY],
+            "net_notional": [0.0, 0.3 * P.CAPITAL_CNY, 0.3 * P.CAPITAL_CNY],
+            "margin_fraction": [0.0, 0.06, 0.06],
+            "stale_marks": [0, 0, 0],
+            "open_contracts": [0, 2, 2],
+            "open_lots": [0, 2, 2],
+            "exit_window_contracts": [0, 0, 0],
+            "deadline_rejections": [0, 0, 0],
+        }, index=dates)
+        return ledger, pd.DataFrame()
+
+    monkeypatch.setattr(P, "simulate", fake_sim)
+    rows, _ = P._save_book_run(
+        "TS_ID_BREADTH_ACTIVE_10D", targets, dominant, {}, dates[0], tmp_path / "run",
+        neutral=False, directional=True, hold=10,
+    )
+    assert seen["neutral"] is False
+    assert seen["name_cap"] == P.NAME_CAP == 0.20
+    assert seen["scaled"].iloc[0, 0] == pytest.approx(0.20)
+    assert rows[0]["target_multiplier"] == P.TARGET_MULTIPLIER == 2.0
+    rows_5x, _ = P._save_book_run(
+        "TS_SYNTHETIC_5X", targets, dominant, {}, dates[0], tmp_path / "run5x",
+        neutral=False, directional=True, target_multiplier=5.0, hold=5,
+    )
+    assert seen["scaled"].iloc[0, 0] == pytest.approx(0.50)
+    assert rows_5x[0]["target_multiplier"] == 5.0
+    assert P.comparison_dir("member_ts") == tmp_path / "strategies" / "comparison_ts"

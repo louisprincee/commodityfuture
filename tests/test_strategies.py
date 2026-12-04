@@ -138,3 +138,61 @@ def test_gate_veto_drops_adverse_flow_and_ignores_missing_flow():
     flow.loc[:, ["A19", "A00"]] = np.nan
     w = veto_weights(score, flow).iloc[0]
     assert w.loc[w.gt(0)].index.tolist() == ["A18", "A19"]
+
+
+def test_minimal_pure_ts_rules_preserve_equal_vol_budget_and_active_normalization():
+    from strategies.member_ts import (
+        ts_id_breadth_10d,
+        ts_id_breadth_active_10d,
+        ts_trend_breadth_10d,
+        ts_trend_breadth_active_10d,
+    )
+    from strategies.member_ts.common import compute_minimal_pure_ts_targets
+
+    for mod in (ts_id_breadth_10d, ts_trend_breadth_10d, ts_trend_breadth_active_10d):
+        assert mod.DIRECTIONAL is True and mod.HOLDING_DAYS == 10
+        with pytest.raises(ValueError, match="2011–2021"):
+            mod.build_targets(pd.DataFrame(), pd.DataFrame(), pd.Timestamp("2022-01-04"), "oos", 1)
+
+    assert ts_id_breadth_active_10d.DIRECTIONAL is True and ts_id_breadth_active_10d.HOLDING_DAYS == 10
+    assert "no_revision" in ts_id_breadth_active_10d.OOS_PROTOCOL
+
+    from src.config import HoldoutViolation
+    oos_dates = pd.bdate_range("2021-12-01", periods=30)
+    with pytest.raises(HoldoutViolation):
+        compute_minimal_pure_ts_targets(
+            pd.DataFrame({"A": 1.0}, index=oos_dates),
+            pd.DataFrame({"A": 0.01}, index=oos_dates),
+            pd.DataFrame(True, index=oos_dates, columns=["A"]),
+            pd.DataFrame("AA2205", index=oos_dates, columns=["A"]),
+            pd.Timestamp("2021-12-20"),
+            holding_days=1,
+            active_only=True,
+            partition="oos",
+        )
+
+    dates = pd.bdate_range("2018-01-02", periods=30)
+    cols = ["A", "B", "C"]
+    ret1 = pd.DataFrame(0.0, index=dates, columns=cols)
+    ret1.iloc[0::2] = 0.01
+    ret1.iloc[1::2] = -0.01
+    signal = pd.DataFrame({"A": 1.0, "B": -0.5, "C": 0.0}, index=dates)
+    eligible = pd.DataFrame(True, index=dates, columns=cols)
+    dominant = pd.DataFrame("AA1805", index=dates, columns=cols)
+
+    base = compute_minimal_pure_ts_targets(
+        signal, ret1, eligible, dominant, dates[20], holding_days=1, active_only=False, partition="research",
+    )
+    row = base.weights.iloc[-1]
+    assert row["A"] == pytest.approx(1.0 / 3.0)
+    assert row["B"] == pytest.approx(-0.5 / 3.0)
+    assert row["C"] == pytest.approx(0.0)
+
+    active = compute_minimal_pure_ts_targets(
+        signal, ret1, eligible, dominant, dates[20], holding_days=1, active_only=True, partition="research",
+    )
+    row_act = active.weights.iloc[-1]
+    assert row_act.abs().sum() == pytest.approx(1.0)
+    assert row_act["A"] == pytest.approx(2.0 / 3.0)
+    assert row_act["B"] == pytest.approx(-1.0 / 3.0)
+    assert row_act["C"] == pytest.approx(0.0)

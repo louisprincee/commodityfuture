@@ -29,6 +29,12 @@ from strategies import Targets
 from strategies.common import HORIZON, NAME_CAP, TARGET_MULTIPLIER
 from strategies.member import persist_identity, persist_identity_flow_veto, sticky_net
 from strategies.member_price import sticky_basis_skew
+from strategies.member_ts import (
+    ts_id_breadth_10d,
+    ts_id_breadth_active_10d,
+    ts_trend_breadth_10d,
+    ts_trend_breadth_active_10d,
+)
 
 CAPITAL_CNY = 10_000_000
 BENCHMARK_BOOK = "LONG_ONLY_BMK"
@@ -621,7 +627,13 @@ def plot_equity_drawdown(
 #   runs/strategies/benchmark/{research,oos,2011-2025,legacy_research}/
 #   runs/strategies/comparison/{research,oos,2011-2025,legacy_research}/
 FAMILIES = {"member": (sticky_net, persist_identity, persist_identity_flow_veto),
-            "member_price": (sticky_basis_skew,)}
+            "member_price": (sticky_basis_skew,),
+            "member_ts": (
+                ts_id_breadth_10d,
+                ts_id_breadth_active_10d,
+                ts_trend_breadth_10d,
+                ts_trend_breadth_active_10d,
+            )}
 DEFAULT_FAMILIES = ("member", "member_price")
 MODULES = {module.STRATEGY_ID: module for books in FAMILIES.values() for module in books}
 FAMILY_OF = {module.STRATEGY_ID: family for family, books in FAMILIES.items() for module in books}
@@ -632,8 +644,11 @@ BOOK_LABELS = {
 # member_price 只保留源码与各自单策略图，不进对比。
 COMPARED = [module.STRATEGY_ID for module in FAMILIES["member"]]
 # 尚无样本外评价协议的保留策略：只允许指定研究期。
-# 2026-12-02 用户条件选择后恢复原百分位否决规则；其原 OOS 协议保持有效。
-RESEARCH_ONLY: set[str] = set()
+RESEARCH_ONLY: set[str] = {
+    "ts_id_breadth_10d",
+    "ts_trend_breadth_10d",
+    "ts_trend_breadth_active_10d",
+}
 PERIOD_LABELS = {"research": "研究期 2011–2021", "legacy_research": "旧研究期 2016–2021", "oos": "样本外 2022–2025"}
 def partition_directory_name(partition: str) -> str:
     if partition == "combined":
@@ -642,8 +657,8 @@ def partition_directory_name(partition: str) -> str:
 
 
 def holding_days(name: str) -> int:
-    """member_price 读策略文件的 HOLDING_DAYS；member 策略固定 HORIZON。"""
-    if FAMILY_OF[name] != "member_price":
+    """member_price / member_ts 读策略文件的 HOLDING_DAYS；member 策略固定 HORIZON。"""
+    if FAMILY_OF[name] not in ("member_price", "member_ts"):
         return HORIZON
     days = MODULES[name].HOLDING_DAYS
     if not isinstance(days, int) or isinstance(days, bool) or days < 1:
@@ -652,17 +667,18 @@ def holding_days(name: str) -> int:
 
 
 def _period_label(name: str, label: str) -> str:
-    return label + (f" · 持有 {holding_days(name)} 日" if FAMILY_OF[name] == "member_price" else "")
+    return label + (f" · 持有 {holding_days(name)} 日"
+                    if FAMILY_OF[name] in ("member_price", "member_ts") else "")
 
 
 def book_dir(name: str) -> Path:
     base = C.strategy_dir(name)
     days = holding_days(name)
-    return base if days == HORIZON else base / f"holding_{days}"
+    return base if (FAMILY_OF[name] != "member_price" or days == HORIZON) else base / f"holding_{days}"
 
 
-def comparison_dir() -> Path:
-    return C.strategy_dir("comparison")
+def comparison_dir(family: str = "member") -> Path:
+    return C.strategy_dir("comparison" if family == "member" else "comparison_ts")
 
 
 def _benchmark_targets(panel: pd.DataFrame, start: pd.Timestamp, partition: str) -> Targets:
@@ -761,10 +777,13 @@ def _partition_inputs(partition: str, *, eval_panel: pd.DataFrame | None = None)
 
 def _save_book_run(book: str, targets: Targets, contracts: pd.DataFrame, market: dict,
                    start: pd.Timestamp, out: Path, *, neutral: bool, hold: int,
+                   directional: bool = False, target_multiplier: float = TARGET_MULTIPLIER,
                    curve_file: str = "equity_curves.csv", save_details: bool = False) -> tuple[list[dict], pd.DataFrame]:
-    """多空等额策略使用目标乘数与策略上限，等权多头基准使用基准上限。"""
-    weights = targets.weights * TARGET_MULTIPLIER if neutral else targets.weights
-    name_cap = NAME_CAP if neutral else BENCHMARK_NAME_CAP
+    """策略账本（中性或方向性 CTA）使用策略目标乘数与策略上限，等权多头基准使用 1.0 与基准上限。"""
+    strategy_scale = neutral or directional
+    applied_multiplier = float(target_multiplier) if strategy_scale else 1.0
+    weights = targets.weights * applied_multiplier if strategy_scale else targets.weights
+    name_cap = NAME_CAP if strategy_scale else BENCHMARK_NAME_CAP
     out.mkdir(parents=True, exist_ok=True)
     rows, curves, main_ledger = [], {}, None
     for ticks in (SLIPPAGE_TICKS, 2):
@@ -773,7 +792,7 @@ def _save_book_run(book: str, targets: Targets, contracts: pd.DataFrame, market:
         )
         row = _book_summary(book, ticks, ledger)
         row.update(start=start.date(), end=ledger.index.max().date(), hold=hold,
-                   target_multiplier=TARGET_MULTIPLIER if neutral else 1,
+                   target_multiplier=applied_multiplier,
                    first_fill=None if fills.empty else fills["date"].min().date(),
                    fee_carried_fills=int(fills["fee_carried"].sum()) if not fills.empty else 0,
                    fee_cross_contract_fills=int(fills["fee_cross_contract"].sum()) if not fills.empty else 0)
@@ -808,7 +827,7 @@ def _run_partition(module, partition: str, base_out: Path, jobs: int, *, inputs=
     else:
         book, curve_file = module.MAIN_BOOK, module.EQUITY_CURVE_FILE
         hold = holding_days(module.STRATEGY_ID)
-        protocol = getattr(module, "OOS_PROTOCOL" if partition == "oos" else "RESEARCH_PROTOCOL", None)
+        protocol = getattr(module, "OOS_PROTOCOL" if partition in ("oos", "combined") else "RESEARCH_PROTOCOL", None)
         if protocol is not None:
             import json
             folder = base_out / partition_directory_name(partition)
@@ -831,9 +850,11 @@ def _run_partition(module, partition: str, base_out: Path, jobs: int, *, inputs=
                                  flat_margin=FLAT_MARGIN, partition=data_partition)
         if market_cache is not None:
             market_cache[key] = market
+    directional = (not benchmark) and bool(getattr(module, "DIRECTIONAL", False))
+    multiplier = TARGET_MULTIPLIER if benchmark else float(getattr(module, "TARGET_MULTIPLIER", TARGET_MULTIPLIER))
     _save_book_run(book, targets, contracts, market, start, base_out / partition_directory_name(partition),
-                   neutral=not benchmark, hold=hold, curve_file=curve_file,
-                   save_details=True)
+                   neutral=(not benchmark) and (not directional), directional=directional,
+                   target_multiplier=multiplier, hold=hold, curve_file=curve_file, save_details=True)
 
 
 def _read_curve(path: Path) -> pd.DataFrame:
@@ -917,12 +938,13 @@ def _run_combined(selected: list[str], jobs: int) -> dict[str, pd.DataFrame]:
 
 
 def write_comparison(partition: str, selected: list[str], equity: pd.DataFrame, *,
-                     research_sharpe: pd.Series | None = None, oos_sharpe: pd.Series | None = None) -> Path:
-    """汇总同一区间下纯会员策略与基准的绩效表、净值与对比图。"""
-    selected = [name for name in selected if FAMILY_OF[name] == "member"]
+                     research_sharpe: pd.Series | None = None, oos_sharpe: pd.Series | None = None,
+                     family: str = "member") -> Path:
+    """汇总同一区间下所选纯会员策略与基准的绩效表、净值与对比图。"""
+    selected = [name for name in selected if FAMILY_OF[name] == family]
     equity = equity[[*(MODULES[name].MAIN_BOOK for name in selected), BENCHMARK_BOOK]]
     folder = partition_directory_name(partition)
-    out = comparison_dir() / folder
+    out = comparison_dir(family) / folder
     out.mkdir(parents=True, exist_ok=True)
     summaries = [pd.read_csv(book_dir(name) / folder / "summary.csv") for name in selected]
     bmk_summary = C.strategy_dir("benchmark") / folder / "summary.csv"
@@ -932,25 +954,26 @@ def write_comparison(partition: str, selected: list[str], equity: pd.DataFrame, 
     equity.to_csv(out / "equity_curves.csv", index_label="date")
     yearly_returns(equity).to_csv(out / "yearly_returns.csv", index=False)
     books = equity.columns.drop(BENCHMARK_BOOK).tolist()
+    prefix = "纯会员策略" if family == "member" else "纯会员时序 CTA"
     if partition == "research":
         plot_equity_drawdown(
             equity, out / "overview.png", strategies=books, benchmark=BENCHMARK_BOOK,
             period_label="研究期 2011–2021（2010 年预热）· 统一非交割执行",
-            title="纯会员策略与等权基准 · 研究期 2011–2021",
+            title=f"{prefix}与等权基准 · 研究期 2011–2021",
             split_date="2016-01-04", left_label="2011–2015 Sharpe", right_label="2016–2021 Sharpe",
             highlight_before=True,
         )
     elif partition == "combined":
         plot_equity_drawdown(
             equity, out / "overview.png", strategies=books, benchmark=BENCHMARK_BOOK,
-            period_label="研究期 + 样本外", title=f"纯会员策略与等权基准 · {folder}",
+            period_label="研究期 + 样本外", title=f"{prefix}与等权基准 · {folder}",
             research_sharpe=research_sharpe, oos_sharpe=oos_sharpe,
         )
     else:
         plot_equity_drawdown(
             equity, out / "overview.png", strategies=books, benchmark=BENCHMARK_BOOK,
             period_label=f"{PERIOD_LABELS[partition]} · 统一非交割执行",
-            title=f"纯会员策略与等权基准 · {PERIOD_LABELS[partition]}", split_sharpe=False,
+            title=f"{prefix}与等权基准 · {PERIOD_LABELS[partition]}", split_sharpe=False,
         )
     print(f"策略对比写入 {out}")
     return out
@@ -1015,10 +1038,30 @@ def main(argv: list[str]) -> int:
                     continue
                 write_comparison(split, compared, equity, research_sharpe=research_sharpe if full else None,
                                  oos_sharpe=oos_sharpe if full else None)
+        ts_active = [m.STRATEGY_ID for m in FAMILIES["member_ts"]
+                     if m.STRATEGY_ID not in RESEARCH_ONLY and m.STRATEGY_ID in selected]
+        if ts_active:
+            ts_cols = [*(MODULES[name].MAIN_BOOK for name in ts_active), BENCHMARK_BOOK]
+            ts_res_sharpe = _period_sharpe(partitions["research"][ts_cols])
+            ts_oos_sharpe = _period_sharpe(partitions["oos"][ts_cols])
+            for split in ("oos", "combined"):
+                write_comparison(
+                    split, ts_active, partitions[split][ts_cols],
+                    research_sharpe=ts_res_sharpe if split == "combined" else None,
+                    oos_sharpe=ts_oos_sharpe if split == "combined" else None,
+                    family="member_ts",
+                )
         return 0
     equity = _evaluate_partition(selected, partition, args.jobs, reuse=False)
     if compare:
         write_comparison(partition, compared, equity[columns])
+    ts_members = [m.STRATEGY_ID for m in FAMILIES["member_ts"]]
+    ts_active = [name for name in ts_members if not (touches_oos and name in RESEARCH_ONLY)]
+    if ((partition == "research" and all(name in selected for name in ts_members))
+            or (touches_oos and ts_active and all(name in selected for name in ts_active)
+                and all(FAMILY_OF[name] == "member_ts" for name in selected))):
+        ts_cols = [*(MODULES[name].MAIN_BOOK for name in ts_active), BENCHMARK_BOOK]
+        write_comparison(partition, ts_active, equity[ts_cols], family="member_ts")
     return 0
 
 

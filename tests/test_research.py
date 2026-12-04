@@ -624,3 +624,59 @@ def test_breadth_research_rejects_holdout_before_transformations():
     frame = pd.DataFrame({"A": [1.]}, index=pd.to_datetime(["2022-01-04"]))
     with pytest.raises(HoldoutViolation):
         economic_signals(frame, frame, frame)
+
+
+def test_cta_stability_layers_enforce_asymmetry_caps_buffer_and_holdout():
+    from research.member.ts_cta_stability import (
+        apply_deadband_buffer,
+        apply_risk_caps_row,
+        build_descriptive_weights,
+        compute_signal_layers,
+    )
+    from src.config import HoldoutViolation
+
+    oos_frame = pd.DataFrame({"A": [1.0]}, index=pd.to_datetime(["2022-01-04"]))
+    with pytest.raises(HoldoutViolation):
+        compute_signal_layers(oos_frame, oos_frame, oos_frame, oos_frame, oos_frame, oos_frame)
+
+    dates = pd.bdate_range("2018-01-02", periods=30)
+    cols = ["CU", "AL", "RB", "HC", "AU"]
+    base = pd.DataFrame(0.0, index=dates, columns=cols)
+    ret1 = base.copy()
+    ret1.iloc[0::2] = 0.01
+    ret1.iloc[1::2] = -0.01
+
+    raw_id = pd.DataFrame({"CU": 0.2, "AL": -0.2, "RB": 0.2, "HC": -0.2, "AU": 0.2}, index=dates)
+    ts_id = pd.DataFrame({"CU": 0.4, "AL": 0.4, "RB": -0.8, "HC": -0.4, "AU": 0.4}, index=dates)
+    ts_acc = pd.DataFrame({"CU": 0.8, "AL": 0.8, "RB": 0.8, "HC": -0.8, "AU": 0.8}, index=dates)
+    ts_brd = pd.DataFrame({"CU": 0.6, "AL": 0.6, "RB": 0.6, "HC": -0.6, "AU": -0.6}, index=dates)
+    roll_y = pd.DataFrame({"CU": 0.1, "AL": 0.1, "RB": 0.1, "HC": 0.1, "AU": 0.1}, index=dates)
+
+    layers, common, vol = compute_signal_layers(raw_id, ts_id, ts_acc, ts_brd, roll_y, ret1)
+    assert not common.iloc[:19].any().any()
+    last = common.index[-1]
+    assert layers["L1_FLOW_PULSE"].loc[last, "AU"] == 0.0
+    assert layers["L1_FLOW_PULSE"].loc[last, "CU"] == pytest.approx(0.7)
+    assert layers["L2_ASYM_ID_GATE"].loc[last, "CU"] == pytest.approx(0.7)
+    assert layers["L2_ASYM_ID_GATE"].loc[last, "AL"] == pytest.approx(0.35)
+    assert layers["L2_ASYM_ID_GATE"].loc[last, "RB"] == 0.0
+    assert layers["L2_ASYM_ID_GATE"].loc[last, "HC"] == pytest.approx(-0.7)
+    assert layers["L3_CARRY_REGIME"].loc[last, "HC"] == pytest.approx(-0.35)
+    assert layers["L3_CARRY_REGIME"].loc[last, "CU"] == pytest.approx(0.7)
+
+    # Risk cap invariants: symbol <= 0.15, sector <= 0.35, |net| <= 0.35, gross <= 1.0
+    sectors = ["base_metals", "base_metals", "ferrous", "ferrous", "precious_metals"]
+    capped = apply_risk_caps_row(np.array([0.4, 0.3, 0.1, -0.05, 0.15]), sectors)
+    assert np.max(np.abs(capped)) <= 0.15 + 1e-12
+    assert np.sum(np.abs(capped[:2])) <= 0.35 + 1e-12
+    assert abs(np.sum(capped)) <= 0.35 + 1e-12
+    assert np.sum(np.abs(capped)) <= 1.0 + 1e-12
+
+    # Deadband keeps tiny jitters frozen and exits cleanly
+    w_df = pd.DataFrame({"CU": [0.20, 0.22, 0.00], "AL": [-0.20, -0.22, 0.00]}, index=dates[:3])
+    buf = apply_deadband_buffer(w_df, rel_tol=0.25)
+    assert buf.iloc[1, 0] == pytest.approx(0.20)
+    assert buf.iloc[2, 0] == 0.0
+
+    weights = build_descriptive_weights(layers, vol, {c: s for c, s in zip(cols, sectors)})
+    assert len(weights) == 6

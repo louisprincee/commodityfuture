@@ -1,11 +1,7 @@
-"""当前会员研究：共同样本的 0/0.5/0.8/1.0 截尾插补与持仓流独立信息。
-
-保留组画像重算描述性统计，不在筛选后缩小检验族重做校正。不构造策略或账户。
-"""
+"""检验会员席位分组、截尾插补和持仓流的增量信息，按固定检验族校正。"""
 from __future__ import annotations
 import argparse
 import itertools
-import json
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -17,7 +13,7 @@ from research.factors.member import (
     sticky_composition,
 )
 from research.ic.statistics import fixed_bh, mean_inference, rank_time_series, rank_corr as _rank_corr, rank_residual
-from research.ic.study import forward_returns, return_matrix
+from research.ic.labels import forward_returns, return_matrix
 from research.settings import MEMBER_REVIEW as SETTINGS
 
 START, END = SETTINGS['start'], SETTINGS['end']
@@ -77,6 +73,20 @@ def evaluate_factors(scores: dict[str, pd.DataFrame], labels: dict[int, pd.DataF
     result, ts = pd.DataFrame(rows), pd.DataFrame(per_name)
     _correct_families(result, ts)
     return result, pd.concat(daily, ignore_index=True), ts
+
+def timeseries_summary(ts: pd.DataFrame) -> pd.DataFrame:
+    """逐品种时序 IC 的横向汇总：均值、可估品种数与 q < 0.05 的正负个数。"""
+    usable = ts.loc[ts.ic.notna()]
+    grouped = usable.groupby(["factor", "horizon", "period"])
+    return pd.DataFrame({
+        "mean_ts_ic": grouped.ic.mean(),
+        "median_ts_ic": grouped.ic.median(),
+        "symbols": grouped.size(),
+        "positive_share": grouped.ic.apply(lambda x: x.gt(0).mean()),
+        "significant_positive": grouped.apply(lambda x: int((x.q_all.lt(.05) & x.ic.gt(0)).sum()), include_groups=False),
+        "significant_negative": grouped.apply(lambda x: int((x.q_all.lt(.05) & x.ic.lt(0)).sum()), include_groups=False),
+    }).reset_index()
+
 
 def matched_imputations(scores):
     result = {}
@@ -442,14 +452,6 @@ def retained_profile_summary(scores, labels):
 def run(out, jobs=4):
     C.assert_research_only(out)
     out.mkdir(parents=True, exist_ok=True)
-    protocol = dict(start=START,end=END,warmup='2010',fractions=[0,.5,.8,1],fixed_original_seat_groups=True,
-                    price_source='actual contract opens; old-code contracts retained after successor listing',
-                    primary='8 full-period h10 XS tests',full='96 XS + all per-symbol TS over 3 periods and 4 horizons',
-                    paired_primary='12 full-period h10 paired differences',paired_full='144 paired differences',
-                    flow_primary='2 residual IC tests at h10',flow_full='24 residual IC tests',
-                    redefinition_primary='4 new sticky seat definitions at h10 (2011-2021)',
-                    exploratory=True, profile_selection='RUN_LONG,DIR_STABLE selected from prior results; current descriptive statistics only; no resized BH family or stale historical q')
-    (out/'protocol.json').write_text(json.dumps(protocol,ensure_ascii=False,indent=2))
     scores, redefs, labels, composition = build_inputs(jobs)
     matched = matched_imputations(scores)
     metadata = {name:FACTOR_META[name] for name in matched}
@@ -458,7 +460,6 @@ def run(out, jobs=4):
     paired_comparisons(daily).to_csv(out/'paired_differences.csv',index=False)
     ts.to_csv(out/'timeseries_ic.csv',index=False)
     flow_incremental(scores,labels).to_csv(out/'flow_incremental.csv',index=False)
-    daily.loc[daily.period.eq('2011-2021')].to_parquet(out/'daily_ic.parquet',index=False)
     plot_comparison(summary,out/'imputation_comparison.png')
     plot_cumulative_ic(daily,out/'cumulative_ic.png')
     yearly = composition_by_year(composition, daily)

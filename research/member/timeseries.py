@@ -1,132 +1,49 @@
-"""会员信号的时序检验（2011–2021，2010 预热；研究期 IC）。
-
-每个品种的信号先换算成相对自身此前 242 日的分位，再与成员研究相同的品种池、收益标签和
-最小样本做截面与逐品种时序 IC。规格与检验族在看到任何结果之前写入 PROTOCOL；不构造仓位。
-"""
+"""检验会员信号的时序 IC，涵盖持仓流加速和方向广度。另计算身份分位的五档未来收益。"""
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from joblib import Parallel, delayed
 
 from src import config as C
 from src import data as D
 from research.factors.member import (
     TIMESERIES_FLOW_EXPERIMENT_META, TIMESERIES_META,
-    TS_DIV_DAYS, TS_MIN_HISTORY, TS_WINDOW,
-    _load_member_signals, extension_factors,
-    market_inputs, member_tables, sticky_flow_breadth, timeseries_factors,
-    timeseries_flow_experiment_factors,
+    breadth_confirmed, load_member_history, timeseries_factors,
+    timeseries_flow_experiment_factors, trailing_percentile_signal,
 )
-from research.ic.study import forward_returns, return_matrix
-from research.member.extensions import timeseries_summary
+from research.ic.statistics import fixed_bh, mean_inference
+from research.ic.labels import forward_returns, return_matrix
 from research.member.review import (
     _FONTS, _GRID, _INK, _MUTED, _SURFACE,
-    END, HORIZONS, MIN_DAYS, MIN_NAMES, START, evaluate_factors,
+    END, HORIZONS, MIN_DAYS, MIN_NAMES, PERIODS, START, evaluate_factors, timeseries_summary,
 )
 
 OUT_NAME = "member_timeseries"
-PROTOCOL = {
-    "declared": "2026-12-02, at the user's request, before any result of these signals or accounts was computed",
-    "seen_before": "Per-symbol time-series IC of raw STICKY_PERSIST_IDENTITY, STICKY_FLOW5 and STICKY_NET_SHARE "
-                   "(follow-up outputs), and the null STICKY_Z250, STICKY_CHG20 and crowding results, were seen "
-                   "before this declaration. The two signals and the divergence rule were proposed from economic "
-                   "arguments, not from a search over windows.",
-    "window": f"{START}..{END}; 2010 warm-up; research partition only; no OOS access",
-    "universe": "shared member universe (src.data.member_universe). Signals are computed on each symbol's full "
-                "factor history, then masked to eligible symbol-days; eligibility never enters the history.",
-    "transform": f"TS_x = 2p - 1. p is the mid-rank of today's value among the finite values of the previous "
-                 f"{TS_WINDOW} sessions (today excluded); missing unless today is finite and at least "
-                 f"{TS_MIN_HISTORY} prior values are finite.",
-    "signals": {name: meta["description"] for name, meta in TIMESERIES_META.items()},
-    "divergence_price": f"ret{TS_DIV_DAYS} = dominant same-contract close-to-close return compounded over "
-                        f"t-{TS_DIV_DAYS - 1}..t, all {TS_DIV_DAYS} days valid; known at the close of t.",
-    "labels": "actual-contract open-to-open forward returns, horizons 1/5/10/20, as in the member review",
-    "min_names": MIN_NAMES, "min_days": MIN_DAYS,
-    "ic_primary": "TS_IDENTITY, TS_FLOW5, TS_FLOW_DIV full-period h10 cross-sectional IC, BH within the 3",
-    "ic_full": "3 signals x 4 horizons x 3 periods cross-sectional + per-symbol time-series IC, BH within the family",
-    "ic_role": "Predictive-content checks under the shared testing rules. IC is a rank association, not a return "
-               "forecast or an account-performance result.",
-    "exploratory": True,
-}
+INPUT_NAMES = ("STICKY_PERSIST_IDENTITY", "STICKY_FLOW5", "STICKY_FLOW", "STICKY_FLOW_BREADTH")
+BREADTH_NAMES = ("EB_ID_LINEAR", "EB_ID_BREADTH")
+BREADTH_META = {name: {"family": "economic_bridge", "sign": 1} for name in BREADTH_NAMES}
+BIN_EDGES = (-.6, -.2, .2, .6)
+def _prepare(out: Path) -> None:
+    C.assert_research_only(out)
+    out.mkdir(parents=True, exist_ok=True)
 
 
-FLOW_EXPERIMENT_NAME = "flow_experiment"
-FLOW_EXPERIMENT_PROTOCOL = {
-    "declared": "2026-12-02, after the brainstorming discussion and before computing either signal's IC",
-    "seen_before": "Prior STICKY_FLOW, STICKY_FLOW5, TS_FLOW5, raw-factor time-series IC and crowding results. "
-                   "The 5/20 acceleration comparison and signed breadth definition were fixed from economic "
-                   "arguments, not selected by a parameter search.",
-    "window": PROTOCOL["window"],
-    "universe": PROTOCOL["universe"],
-    "transform": PROTOCOL["transform"],
-    "signals": {name: meta["description"] for name, meta in TIMESERIES_FLOW_EXPERIMENT_META.items()},
-    "raw_definitions": {
-        "flow_acceleration": "Trailing mean STICKY_FLOW over 5 sessions minus its trailing mean over 20 sessions; "
-                             "both windows require every daily flow observation.",
-        "flow_breadth": "Among sticky seats present in the top-20 long/short holding lists, "
-                        "(sum sign(dL) - sum sign(dS)) / (number of expected long-side and short-side records); "
-                        "requires at least one sticky record on each side and complete finite changes for every "
-                        "expected sticky record; zero changes contribute zero.",
-    },
-    "labels": PROTOCOL["labels"],
-    "min_names": MIN_NAMES, "min_days": MIN_DAYS,
-    "ic_primary": "TS_FLOW_ACCEL and TS_FLOW_BREADTH full-period h10 cross-sectional IC, BH within the 2",
-    "ic_full": "2 signals x 4 horizons x 3 periods cross-sectional + per-symbol time-series IC, BH within the family",
-    "ic_role": "Predictive-content checks only; no account construction or backtests.",
-    "exploratory": True,
-}
-
-
-def _build_inputs_with_raw(jobs: int):
+def build_inputs(jobs: int):
+    """研究期会员因子完整历史、品种池、同合约收盘收益与开盘到开盘未来收益标签。"""
     panel = D.load_panel()
     C.assert_no_holdout_dates(panel.date, "时序研究面板")
     panel = panel.loc[panel.symbol.isin(C.COMMODITY_SYMBOLS)].sort_values(["date", "symbol"])
-    raw, dominant, eligible = _load_member_signals(
-        panel, pd.Timestamp(START), "research", jobs,
-        extension=("STICKY_PERSIST_IDENTITY", "STICKY_FLOW5"), raw=True,
-    )
+    raw, dominant, eligible = load_member_history(panel, pd.Timestamp(START), jobs, "research", INPUT_NAMES)
     ret1 = panel.pivot(index="date", columns="symbol", values="ret1").reindex(
         index=eligible.index, columns=eligible.columns)
-    ts_signals = timeseries_factors(raw["STICKY_PERSIST_IDENTITY"], raw["STICKY_FLOW5"], ret1)
-    scores = {name: ts_signals[name].where(eligible).loc[START:END] for name in TIMESERIES_META}
-    raw_identity = raw["STICKY_PERSIST_IDENTITY"].where(eligible).loc[START:END]
     bars = D.load_contracts("research")
     returns = return_matrix(dominant, bars.set_index(["contract", "date"])["open"])
-    first = next(iter(scores.values()))
-    labels = {h: forward_returns(returns, h).reindex_like(first) for h in HORIZONS}
-    return scores, labels, raw_identity
-
-
-
-
-def _build_flow_experiment_inputs(jobs: int):
-    panel = D.load_panel()
-    C.assert_no_holdout_dates(panel.date, "持仓流时序实验面板")
-    panel = panel.loc[panel.symbol.isin(C.COMMODITY_SYMBOLS)].sort_values(["date", "symbol"])
-    eligible, dominant = D.member_universe(panel, pd.Timestamp(START), "research")
-
-    def one(symbol):
-        tables = member_tables(symbol, eligible.index, top20=True, partition="research")
-        market = market_inputs(panel, symbol).reindex(eligible.index)
-        flow = extension_factors(tables, market, names=("STICKY_FLOW",))["STICKY_FLOW"]
-        breadth = sticky_flow_breadth(tables, market)
-        return flow, breadth
-
-    symbols = list(eligible.columns)
-    parts = Parallel(n_jobs=jobs, prefer="threads")(delayed(one)(symbol) for symbol in symbols)
-    flow = pd.DataFrame({symbol: part[0] for symbol, part in zip(symbols, parts)}, index=eligible.index)
-    breadth = pd.DataFrame({symbol: part[1] for symbol, part in zip(symbols, parts)}, index=eligible.index)
-    signals = timeseries_flow_experiment_factors(flow, breadth)
-    scores = {name: value.where(eligible).loc[START:END] for name, value in signals.items()}
-    bars = D.load_contracts("research")
-    returns = return_matrix(dominant, bars.set_index(["contract", "date"])["open"])
-    labels = {h: forward_returns(returns, h).reindex_like(next(iter(scores.values()))) for h in HORIZONS}
-    return scores, labels
+    frame = eligible.loc[START:END]
+    labels = {h: forward_returns(returns, h).reindex_like(frame) for h in HORIZONS}
+    return raw, eligible, ret1, labels
 
 
 def _style_axis(ax, grid_axis: str = "y") -> None:
@@ -334,11 +251,77 @@ def run_tail_diagnostics(out: Path, scores: dict[str, pd.DataFrame], labels: dic
 
 
 
-def run(out: Path, jobs: int = 8) -> None:
-    C.assert_research_only(out)
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "protocol.json").write_text(json.dumps(PROTOCOL, ensure_ascii=False, indent=2), encoding="utf-8")
-    scores, labels, raw_identity = _build_inputs_with_raw(jobs)
+def economic_signals(identity, raw_breadth, ret1):
+    """身份连续与广度确认；共同样本只要求身份、原始广度和 RV20 有效。"""
+    C.assert_no_holdout_dates(identity.index, "身份与广度输入")
+    vol = ret1.reindex_like(identity).rolling(20, min_periods=20).std().clip(lower=.005)
+    raw_breadth = raw_breadth.reindex_like(identity)
+    common = np.isfinite(identity) & np.isfinite(raw_breadth) & np.isfinite(vol)
+    scores = {"EB_ID_LINEAR": identity, "EB_ID_BREADTH": breadth_confirmed(identity, raw_breadth)}
+    return {name: frame.where(common) for name, frame in scores.items()}, common, vol
+
+
+def bin_returns(scores, labels):
+    """Descriptive fixed-bin forward returns; these are not account returns."""
+    rows, daily = [], []
+    frame = scores["EB_ID_LINEAR"]
+    buckets = pd.DataFrame(np.digitize(frame, BIN_EDGES), index=frame.index, columns=frame.columns)
+    for h, label in labels.items():
+        outcome = label.reindex_like(frame)
+        for bucket in range(5):
+            values = outcome.where(buckets.eq(bucket) & frame.notna())
+            series = values.mean(axis=1)
+            daily.append(pd.DataFrame({"date": frame.index, "factor": "EB_ID_LINEAR", "horizon": h,
+                                       "bucket": bucket + 1, "return": series, "names": values.count(axis=1)}))
+            for period, (left, right) in PERIODS.items():
+                stat = mean_inference(series.loc[left:right], max(20, 2 * h), MIN_DAYS)
+                stat["mean_return"] = stat.pop("mean_ic")
+                rows.append(dict(factor="EB_ID_LINEAR", horizon=h, bucket=bucket + 1, period=period, **stat))
+    result = pd.DataFrame(rows)
+    result["q_all"] = fixed_bh(result.p)
+    return result, pd.concat(daily, ignore_index=True)
+
+
+def _plot_breadth_and_bins(contributions: pd.DataFrame, bins: pd.DataFrame, output: Path) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import PercentFormatter
+
+    bins = bins.sort_values("bucket")
+    mean = bins.mean_return
+    errors = np.vstack([mean - bins.ci_low, bins.ci_high - mean])
+    series = (("EB_ID_LINEAR", "净多占比历史分位", "#147D89", "--"),
+              ("EB_ID_BREADTH", "广度确认后的净多占比分位", "#8D83B5", "-"))
+    percentile_edges = (np.array((-1., *BIN_EDGES, 1.)) + 1.) / 2.
+    tick_labels = [f"{lower:.0%}–{upper:.0%}" for lower, upper in zip(percentile_edges[:-1], percentile_edges[1:])]
+    with plt.rc_context({**_FONTS, "text.color": _INK, "axes.labelcolor": _MUTED,
+                         "xtick.color": _MUTED, "ytick.color": _MUTED}):
+        fig, (left, right) = plt.subplots(1, 2, figsize=(13.6, 5.6), facecolor=_SURFACE,
+                                          gridspec_kw={"width_ratios": [1.15, 1.0]})
+        plot_cumulative_ts_ic(left, contributions, series)
+        right.axhline(0, color="#9aa8b2", lw=0.8, zorder=1)
+        right.bar(bins.bucket, mean, width=0.55, color=np.where(mean.ge(0), "#147D89", "#B76569"),
+                  yerr=errors, error_kw={"ecolor": "#546874", "capsize": 4, "elinewidth": 1.15}, zorder=3)
+        right.set_xticks(bins.bucket, tick_labels)
+        right.set_xlabel("净多占比历史分位", fontsize=9.5)
+        right.set_ylabel("平均收益（95% HAC 区间）", fontsize=9.5)
+        right.yaxis.set_major_formatter(PercentFormatter(1., decimals=2))
+        right.set_title("10 日未来收益", loc="left", fontsize=11.3, fontweight="bold", pad=10)
+        _style_axis(right)
+
+        fig.text(0.018, 0.948, "广度确认与净多占比分档收益 · 2011–2021", fontsize=14.3, fontweight="bold")
+        fig.tight_layout(rect=(0, 0, 1, 0.91), w_pad=2.6)
+        fig.savefig(output, dpi=180, facecolor=_SURFACE)
+        plt.close(fig)
+
+
+def run_core(out: Path, inputs) -> None:
+    raw, eligible, ret1, labels = inputs
+    _prepare(out)
+    ts_signals = timeseries_factors(raw["STICKY_PERSIST_IDENTITY"], raw["STICKY_FLOW5"], ret1)
+    scores = {name: ts_signals[name].where(eligible).loc[START:END] for name in TIMESERIES_META}
+    raw_identity = raw["STICKY_PERSIST_IDENTITY"].where(eligible).loc[START:END]
     summary, daily, ts = evaluate_factors(scores, labels, TIMESERIES_META)
     # Preserve the original three-signal family and its corrections before exporting views.
     symbol_summary = timeseries_summary(ts)
@@ -350,14 +333,12 @@ def run(out: Path, jobs: int = 8) -> None:
     print(summary.loc[summary.period.eq("2011-2021") & summary.horizon.eq(10), columns].round(5).to_string(index=False))
 
 
-def run_flow_experiment(out: Path, jobs: int = 8) -> None:
+def run_flow(out: Path, inputs) -> None:
     """Evaluate the predeclared flow-acceleration and signed-breadth IC family."""
-    C.assert_research_only(out)
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "protocol.json").write_text(
-        json.dumps(FLOW_EXPERIMENT_PROTOCOL, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    scores, labels = _build_flow_experiment_inputs(jobs)
+    raw, eligible, _, labels = inputs
+    _prepare(out)
+    signals = timeseries_flow_experiment_factors(raw["STICKY_FLOW"], raw["STICKY_FLOW_BREADTH"])
+    scores = {name: value.where(eligible).loc[START:END] for name, value in signals.items()}
     summary, daily, ts = evaluate_factors(scores, labels, TIMESERIES_FLOW_EXPERIMENT_META)
     symbol_summary = timeseries_summary(ts)
     summary.to_csv(out / "full_signal_ic.csv", index=False)
@@ -366,16 +347,11 @@ def run_flow_experiment(out: Path, jobs: int = 8) -> None:
     symbol_summary.to_csv(out / "full_symbol_summary.csv", index=False)
 
     primary = summary.loc[summary.horizon.eq(10) & summary.period.eq("2011-2021")]
-    symbol_primary = symbol_summary.loc[
-        symbol_summary.horizon.eq(10) & symbol_summary.period.eq("2011-2021")
-    ]
-    primary.merge(symbol_primary, on=["factor", "horizon", "period"], validate="one_to_one").to_csv(
-        out / "signal_ic.csv", index=False
-    )
+    symbol_primary = symbol_summary.loc[symbol_summary.horizon.eq(10) & symbol_summary.period.eq("2011-2021")]
+    merged = primary.merge(symbol_primary, on=["factor", "horizon", "period"], validate="one_to_one")
+    merged.to_csv(out / "signal_ic.csv", index=False)
     symbol_primary.to_csv(out / "signal_symbol_summary.csv", index=False)
-    ts.loc[ts.horizon.eq(10) & ts.period.eq("2011-2021")].to_csv(
-        out / "signal_symbol_ic.csv", index=False
-    )
+    ts.loc[ts.horizon.eq(10) & ts.period.eq("2011-2021")].to_csv(out / "signal_symbol_ic.csv", index=False)
     contributions = ts_daily_contributions(scores, {10: labels[10]})
     _plot_ic_and_symbol_detail(
         contributions, ts, out / "flow_experiment_ic.png",
@@ -384,20 +360,52 @@ def run_flow_experiment(out: Path, jobs: int = 8) -> None:
         focus="TS_FLOW_BREADTH", focus_label="方向广度分位", title="持仓流加速与席位方向广度 · 2011–2021",
     )
     columns = ["factor", "mean_ic", "q_primary", "mean_ts_ic", "positive_share", "significant_positive"]
-    print(primary.merge(symbol_primary, on=["factor", "horizon", "period"], validate="one_to_one")
-          [columns].round(5).to_string(index=False))
+    print(merged[columns].round(5).to_string(index=False))
+
+
+def run_breadth(out: Path, inputs) -> None:
+    raw, eligible, ret1, labels = inputs
+    _prepare(out)
+    identity = trailing_percentile_signal(raw["STICKY_PERSIST_IDENTITY"])
+    scores, common, _ = economic_signals(identity, raw["STICKY_FLOW_BREADTH"], ret1)
+    common = (common & eligible).loc[START:END]
+    scores = {name: value.loc[START:END].where(common) for name, value in scores.items()}
+    summary, daily, ts = evaluate_factors(scores, labels, BREADTH_META)
+    symbol_summary = timeseries_summary(ts)
+    for filename, table in (("full_signal_ic.csv", summary), ("full_daily_ic.csv", daily),
+                            ("full_symbol_ic.csv", ts), ("full_symbol_summary.csv", symbol_summary)):
+        table.to_csv(out / filename, index=False)
+    primary = symbol_summary.loc[symbol_summary.period.eq("2011-2021") & symbol_summary.horizon.eq(10)]
+    primary = primary.set_index("factor").loc[list(BREADTH_NAMES)].reset_index()
+    columns = ["factor", "horizon", "period", "mean_ts_ic", "positive_share", "symbols",
+               "significant_positive", "significant_negative"]
+    primary[columns].to_csv(out / "timeseries_ic.csv", index=False)
+    bins, bin_daily = bin_returns(scores, labels)
+    bins.to_csv(out / "full_bin_returns.csv", index=False)
+    bin_daily.to_csv(out / "full_bin_daily.csv", index=False)
+    primary_bins = bins.loc[bins.period.eq("2011-2021") & bins.horizon.eq(10)]
+    primary_bins.to_csv(out / "bin_returns.csv", index=False)
+    contributions = ts_daily_contributions(scores, {10: labels[10]})
+    _plot_breadth_and_bins(contributions, primary_bins, out / "breadth_confirmation.png")
+    coverage = pd.DataFrame({"date": common.index, "common_names": common.sum(axis=1),
+                             "account_eligible": common.sum(axis=1).ge(MIN_NAMES)})
+    coverage.to_csv(out / "coverage.csv", index=False)
+    print(primary[["factor", "mean_ts_ic", "positive_share", "significant_positive",
+                   "significant_negative"]].round(5).to_string(index=False), flush=True)
+
+
+STUDIES = {"core": (run_core, ""), "flow": (run_flow, "flow_experiment"), "breadth": (run_breadth, "economic_bridge")}
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="运行会员持仓时序 IC 与未来收益诊断。")
     parser.add_argument("--jobs", type=int, default=8)
-    parser.add_argument("--flow-experiment", action="store_true",
-                        help="持仓流加速与席位方向广度时序 IC（FLOW_EXPERIMENT_PROTOCOL）")
+    parser.add_argument("--study", choices=["all", *STUDIES], default="all")
     args = parser.parse_args()
-    if args.flow_experiment:
-        run_flow_experiment(C.study_dir(OUT_NAME) / FLOW_EXPERIMENT_NAME, args.jobs)
-    else:
-        run(C.study_dir(OUT_NAME), args.jobs)
+    inputs = build_inputs(args.jobs)
+    for name in STUDIES if args.study == "all" else [args.study]:
+        study, folder = STUDIES[name]
+        study(C.study_dir(OUT_NAME) / folder, inputs)
 
 
 if __name__ == "__main__":

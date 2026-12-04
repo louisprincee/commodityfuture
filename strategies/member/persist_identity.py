@@ -1,7 +1,4 @@
-"""持久粘性身份：按 STICKY_PERSIST_IDENTITY 排名，仅要求自身分数有效，不以持仓流或基线因子筛样本。
-
-2026-11-26 用户指定的独立样本规格；不同于旧组合实验的 STICKY_PI_REF。
-"""
+"""按有效的 STICKY_PERSIST_IDENTITY 截面排序，取两端构建多空仓位。"""
 import numpy as np
 import pandas as pd
 
@@ -12,7 +9,6 @@ from strategies.common import HORIZON, TAIL_SHARE, hold_cohorts, tail_weights
 STRATEGY_ID = "persist_identity"
 MAIN_BOOK = "PERSIST_IDENTITY"
 LABEL = "持久粘性身份"
-EQUITY_CURVE_FILE = "equity_curves.csv"
 FACTOR = "STICKY_PERSIST_IDENTITY"
 
 

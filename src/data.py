@@ -1,4 +1,4 @@
-"""读取米筐商品日频数据，构造主力 / 次主力日面板与时点流动性池。研究期与样本外分开读取。"""
+"""读取米筐商品期货日频数据，构建主次合约日面板和时点流动性池。"""
 from __future__ import annotations
 
 import os
@@ -339,19 +339,6 @@ def load_dominant(symbol: str, rank: int, partition: str = "research") -> pd.Ser
     return series
 
 
-def load_roll_yield(symbol: str, partition: str = "research") -> pd.DataFrame:
-    path = external_root(partition) / "roll_yield" / f"{symbol}_main_sub.pkl"
-    _guard(path, partition)
-    obj = pd.read_pickle(path)
-    if obj is None or obj.empty:
-        return pd.DataFrame()
-    if isinstance(obj.index, pd.MultiIndex):
-        obj = obj.droplevel("underlying_symbol")
-    obj.index = pd.to_datetime(obj.index).normalize()
-    _check_dates(obj.index, partition, f"{symbol} roll_yield")
-    return obj
-
-
 MEMBER_SIDES = ("long", "short", "volume")
 
 
@@ -410,42 +397,6 @@ def load_member_rank(symbol: str, partition: str = "research") -> pd.DataFrame:
     return out
 
 
-def load_member_rank_contracts(symbol: str, partition: str = "research",
-                               sides: tuple[str, ...] = ("long", "short")) -> pd.DataFrame:
-    """合约级前 20 名排名长表，附 contract 列。"""
-    if not sides or not set(sides) <= set(MEMBER_SIDES):
-        raise ValueError("合约级榜单类型必须是 long、short 或 volume")
-    root = external_root(partition) / "member_rank_contracts"
-    _guard(root, partition)
-    if not root.exists():
-        return pd.DataFrame()
-    side_pattern = "|".join(sides)
-    prefixes = [symbol]
-    cuts: dict[str, pd.Timestamp] = {}
-    if partition == "research":
-        for old, cut in legacy_sources(symbol):
-            prefixes.append(old)
-            cuts[old] = cut
-    parts = []
-    names = sorted(os.listdir(root))
-    for prefix in prefixes:
-        pattern = re.compile(rf"^{re.escape(prefix)}\d{{4}}_({side_pattern})\.pkl$")
-        for name in names:
-            matched = pattern.match(name)
-            if not matched:
-                continue
-            frame = _read_rank(root / name, partition)
-            if frame.empty:
-                continue
-            if prefix in cuts:
-                frame = frame.loc[frame["trading_date"].lt(cuts[prefix])]
-            if not frame.empty:
-                parts.append(frame.assign(contract=name.rsplit("_", 1)[0], side=matched.group(1)))
-    if not parts:
-        return pd.DataFrame()
-    return pd.concat(parts, ignore_index=True)
-
-
 def symbols_with_data(partition: str = "research") -> list[str]:
     root = external_root(partition) / "dominant"
     _guard(root, partition)
@@ -501,11 +452,6 @@ def build_daily_panel(partition: str = "research", symbols: list[str] | None = N
         leg1 = _leg(sub, r1, "c1_")
         leg2 = _leg(sub, r2.dropna(), "c2_").reindex(r1.index)
         frame = leg1.join(leg2)
-        ry = load_roll_yield(symbol, partition)
-        if not ry.empty:
-            frame["roll_yield_ann"] = ry["annualized_yield"].reindex(frame.index)
-        else:
-            frame["roll_yield_ann"] = np.nan
         frame["symbol"] = symbol
         frame.index.name = "date"
         parts.append(frame.reset_index())
@@ -567,7 +513,7 @@ PANEL_DIR = C.study_dir("panel")
 def _panel_source_signature() -> str:
     """面板直接输入及其构造口径；替换同名源文件也会使缓存失效。只查看研究分区。"""
     root = external_root("research")
-    paths = [path for name in ("contracts", "dominant", "roll_yield")
+    paths = [path for name in ("contracts", "dominant")
              for path in (root / name).glob("*.pkl")]
     paths.extend([C.execution_dir("research") / "contract_multipliers.csv",
                   Path(__file__), Path(C.__file__)])

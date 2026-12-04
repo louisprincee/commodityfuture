@@ -9,15 +9,10 @@ from backtest import engine as P
 def test_registered_strategies_and_continuous_date_folder():
     assert set(P.MODULES) == {
         "sticky_net", "persist_identity", "persist_identity_flow_veto", "sticky_basis_skew",
-        "ts_id_breadth_10d", "ts_id_breadth_active_10d",
-        "ts_trend_breadth_10d", "ts_trend_breadth_active_10d",
+        "ts_id_breadth_active_10d",
     }
-    assert P.COMPARED == ["sticky_net", "persist_identity", "persist_identity_flow_veto"]
-    assert P.RESEARCH_ONLY == {
-        "ts_id_breadth_10d",
-        "ts_trend_breadth_10d",
-        "ts_trend_breadth_active_10d",
-    }
+    assert P.COMPARISON_DIRS == {"member": "comparison", "member_ts": "comparison_ts"}
+    assert [m.STRATEGY_ID for m in P.FAMILIES["member_ts"]] == ["ts_id_breadth_active_10d"]
     assert P.partition_directory_name("combined") == "2011-2025"
     assert P.partition_directory_name("research") == "research"
 
@@ -502,26 +497,25 @@ def test_engine_research_window_uses_2010_warmup_and_preserves_legacy(monkeypatc
     assert legacy_part == "research"
 
 
-def test_research_only_strategy_never_reaches_oos(monkeypatch):
-    sealed = "persist_identity_flow_veto"
-    monkeypatch.setattr(P, "RESEARCH_ONLY", {sealed})
+def test_comparisons_written_per_complete_family(monkeypatch):
     seen = []
     books = pd.DataFrame(columns=[*(m.MAIN_BOOK for m in P.MODULES.values()), P.BENCHMARK_BOOK])
-    monkeypatch.setattr(P, "_evaluate_partition",
-                        lambda selected, partition, jobs, reuse: seen.append((partition, list(selected))) or books)
-    monkeypatch.setattr(P, "write_comparison", lambda *a, **k: seen.append(("comparison", list(a[1]))))
-    monkeypatch.setattr(P, "_run_combined", lambda selected, jobs: seen.append(("combined", list(selected)))
-                        or {split: books for split in ("research", "oos", "combined")})
-    with pytest.raises(SystemExit):
-        P.main([sealed, "--oos"])
-    with pytest.raises(SystemExit):
-        P.main([sealed, "--start", "2011", "--end", "2025"])
+    monkeypatch.setattr(P, "_evaluate_partition", lambda selected, partition, jobs: books)
+    monkeypatch.setattr(P, "_run_combined", lambda selected, jobs: {s: books for s in ("research", "oos", "combined")})
+    monkeypatch.setattr(P, "_period_sharpe", lambda equity: None)
+    monkeypatch.setattr(P, "write_comparison",
+                        lambda split, names, equity, family="member", **k: seen.append((split, family, list(names))))
+    P.main(["persist_identity", "--oos"])
     assert seen == []
     P.main(["--family", "member", "--oos"])
-    P.main(["--family", "member", "--start", "2011", "--end", "2025"])
-    assert all(sealed not in names for _, names in seen)
-    assert ("oos", ["sticky_net", "persist_identity"]) in seen
-    assert ("combined", ["sticky_net", "persist_identity"]) in seen
+    assert seen == [("oos", "member", ["sticky_net", "persist_identity", "persist_identity_flow_veto"])]
+    seen.clear()
+    P.main(["--family", "member_ts", "--start", "2011", "--end", "2025"])
+    assert [(split, family) for split, family, _ in seen] == [
+        ("research", "member_ts"), ("oos", "member_ts"), ("combined", "member_ts")]
+    seen.clear()
+    P.main(["--start", "2016", "--end", "2021"])
+    assert [family for _, family, _ in seen] == ["member"]
 
 
 def test_directional_member_ts_uses_2x_target_multiplier_and_name_cap(tmp_path, monkeypatch):
@@ -533,40 +527,60 @@ def test_directional_member_ts_uses_2x_target_multiplier_and_name_cap(tmp_path, 
     seen = {}
 
     def fake_sim(sim_weights, contracts, market, start, *, neutral, slippage_ticks, name_cap):
-        seen["neutral"] = neutral
-        seen["name_cap"] = name_cap
-        seen["scaled"] = sim_weights.copy()
+        seen.update(neutral=neutral, name_cap=name_cap, scaled=sim_weights.copy())
         ledger = pd.DataFrame({
-            "equity": [P.CAPITAL_CNY] * 3,
-            "return": [0.0, 0.01, 0.0],
-            "turnover": [0.0, 0.1, 0.0],
-            "gross_pnl": [0.0, 1e5, 0.0],
-            "fees": [0.0, 100.0, 0.0],
-            "slippage": [0.0, 200.0, 0.0],
+            "equity": [P.CAPITAL_CNY] * 3, "return": [0.0, 0.01, 0.0], "turnover": [0.0, 0.1, 0.0],
+            "gross_pnl": [0.0, 1e5, 0.0], "fees": [0.0, 100.0, 0.0], "slippage": [0.0, 200.0, 0.0],
             "gross_notional": [0.0, 0.3 * P.CAPITAL_CNY, 0.3 * P.CAPITAL_CNY],
             "net_notional": [0.0, 0.3 * P.CAPITAL_CNY, 0.3 * P.CAPITAL_CNY],
-            "margin_fraction": [0.0, 0.06, 0.06],
-            "stale_marks": [0, 0, 0],
-            "open_contracts": [0, 2, 2],
-            "open_lots": [0, 2, 2],
-            "exit_window_contracts": [0, 0, 0],
-            "deadline_rejections": [0, 0, 0],
+            "margin_fraction": [0.0, 0.06, 0.06], "stale_marks": [0, 0, 0], "open_contracts": [0, 2, 2],
+            "open_lots": [0, 2, 2], "exit_window_contracts": [0, 0, 0], "deadline_rejections": [0, 0, 0],
         }, index=dates)
         return ledger, pd.DataFrame()
 
     monkeypatch.setattr(P, "simulate", fake_sim)
     rows, _ = P._save_book_run(
         "TS_ID_BREADTH_ACTIVE_10D", targets, dominant, {}, dates[0], tmp_path / "run",
-        neutral=False, directional=True, hold=10,
+        benchmark=False, neutral=False, hold=10,
     )
     assert seen["neutral"] is False
     assert seen["name_cap"] == P.NAME_CAP == 0.20
     assert seen["scaled"].iloc[0, 0] == pytest.approx(0.20)
     assert rows[0]["target_multiplier"] == P.TARGET_MULTIPLIER == 2.0
-    rows_5x, _ = P._save_book_run(
-        "TS_SYNTHETIC_5X", targets, dominant, {}, dates[0], tmp_path / "run5x",
-        neutral=False, directional=True, target_multiplier=5.0, hold=5,
-    )
-    assert seen["scaled"].iloc[0, 0] == pytest.approx(0.50)
-    assert rows_5x[0]["target_multiplier"] == 5.0
+    P._save_book_run("LONG_ONLY_BMK", targets, dominant, {}, dates[0], tmp_path / "bmk",
+                     benchmark=True, neutral=False, hold=1)
+    assert seen["name_cap"] == P.BENCHMARK_NAME_CAP
+    assert seen["scaled"].iloc[0, 0] == pytest.approx(0.10)
     assert P.comparison_dir("member_ts") == tmp_path / "strategies" / "comparison_ts"
+
+
+def test_failed_slippage_sensitivity_preserves_existing_run(tmp_path, monkeypatch):
+    dates = pd.bdate_range("2011-01-04", periods=3)
+    weights = pd.DataFrame({"CU": 0.0}, index=dates)
+    dominant = pd.DataFrame({"CU": "CU1105"}, index=dates)
+    previous = {"daily_ledger.csv": "date,equity\n2011-01-04,1\n", "fills.csv": "date,trade_lots\n"}
+    for name, contents in previous.items():
+        (tmp_path / name).write_text(contents)
+    simulate = P.simulate
+
+    def fail_at_two_ticks(*args, slippage_ticks, **kwargs):
+        if slippage_ticks == 2:
+            raise P.ExecutionFailure("two-tick scenario failed")
+        return simulate(*args, slippage_ticks=slippage_ticks, **kwargs)
+
+    monkeypatch.setattr(P, "simulate", fail_at_two_ticks)
+    with pytest.raises(P.ExecutionFailure, match="two-tick scenario failed"):
+        P._save_book_run("LONG_ONLY_BMK", P.Targets(weights, dominant), dominant, {}, dates[0], tmp_path,
+                         benchmark=True, neutral=False, hold=1)
+    assert {path.name: path.read_text() for path in tmp_path.iterdir()} == previous
+
+
+def test_zero_fill_run_writes_a_readable_fills_csv(tmp_path):
+    dates = pd.bdate_range("2011-01-04", periods=3)
+    weights = pd.DataFrame({"CU": 0.0}, index=dates)
+    dominant = pd.DataFrame({"CU": "CU1105"}, index=dates)
+    P._save_book_run("LONG_ONLY_BMK", P.Targets(weights, dominant), dominant, {}, dates[0], tmp_path,
+                     benchmark=True, neutral=False, hold=1)
+    fills = pd.read_csv(tmp_path / "fills.csv")
+    assert fills.empty
+    assert {"date", "contract", "trade_lots", "fee_source_date"} <= set(fills.columns)

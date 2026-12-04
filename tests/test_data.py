@@ -362,7 +362,7 @@ def test_legacy_dominant_does_not_overwrite_successor_days():
     assert str(out.index.min().date()) == "2014-06-16"
 
 
-def test_build_daily_panel_oos_carries_research_prior_close_across_boundary(monkeypatch):
+def test_build_daily_panel_oos_carries_research_prior_close_across_boundary(tmp_path, monkeypatch):
     res_dates = pd.to_datetime(["2021-12-30", "2021-12-31"])
     oos_dates = pd.to_datetime(["2022-01-04", "2022-01-05"])
     res_df = pd.DataFrame({
@@ -388,9 +388,10 @@ def test_build_daily_panel_oos_carries_research_prior_close_across_boundary(monk
     monkeypatch.setattr(D, "load_dominant", lambda sym, rank=1, part="research": pd.Series(
         ["RB2205" if rank == 1 else "RB2210"] * 2, index=oos_dates, name=f"rank{rank}",
     ))
-    monkeypatch.setattr(D, "load_roll_yield", lambda sym, part="research": pd.DataFrame())
+    monkeypatch.setattr(D, "external_root", lambda part: tmp_path / part)
 
     out = D.build_daily_panel("oos")
+    assert "roll_yield_ann" not in out
     assert out["date"].tolist() == list(oos_dates)
     assert out.loc[0, "c1_prev_close"] == pytest.approx(4050.0)
     assert out.loc[0, "c2_prev_close"] == pytest.approx(3920.0)

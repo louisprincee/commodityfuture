@@ -140,22 +140,12 @@ def test_gate_veto_drops_adverse_flow_and_ignores_missing_flow():
     assert w.loc[w.gt(0)].index.tolist() == ["A18", "A19"]
 
 
-def test_minimal_pure_ts_rules_preserve_equal_vol_budget_and_active_normalization():
-    from strategies.member_ts import (
-        ts_id_breadth_10d,
-        ts_id_breadth_active_10d,
-        ts_trend_breadth_10d,
-        ts_trend_breadth_active_10d,
-    )
-    from strategies.member_ts.common import compute_minimal_pure_ts_targets
-
-    for mod in (ts_id_breadth_10d, ts_trend_breadth_10d, ts_trend_breadth_active_10d):
-        assert mod.DIRECTIONAL is True and mod.HOLDING_DAYS == 10
-        with pytest.raises(ValueError, match="2011–2021"):
-            mod.build_targets(pd.DataFrame(), pd.DataFrame(), pd.Timestamp("2022-01-04"), "oos", 1)
+def test_ts_id_breadth_active_normalization_and_breadth_confirmation():
+    from research.factors.member import breadth_confirmed, trailing_percentile_signal
+    from strategies.member_ts import ts_id_breadth_active_10d
+    from strategies.member_ts.ts_id_breadth_active_10d import signal_targets as compute_minimal_pure_ts_targets
 
     assert ts_id_breadth_active_10d.DIRECTIONAL is True and ts_id_breadth_active_10d.HOLDING_DAYS == 10
-    assert "no_revision" in ts_id_breadth_active_10d.OOS_PROTOCOL
 
     from src.config import HoldoutViolation
     oos_dates = pd.bdate_range("2021-12-01", periods=30)
@@ -167,7 +157,6 @@ def test_minimal_pure_ts_rules_preserve_equal_vol_budget_and_active_normalizatio
             pd.DataFrame("AA2205", index=oos_dates, columns=["A"]),
             pd.Timestamp("2021-12-20"),
             holding_days=1,
-            active_only=True,
             partition="oos",
         )
 
@@ -180,19 +169,23 @@ def test_minimal_pure_ts_rules_preserve_equal_vol_budget_and_active_normalizatio
     eligible = pd.DataFrame(True, index=dates, columns=cols)
     dominant = pd.DataFrame("AA1805", index=dates, columns=cols)
 
-    base = compute_minimal_pure_ts_targets(
-        signal, ret1, eligible, dominant, dates[20], holding_days=1, active_only=False, partition="research",
-    )
-    row = base.weights.iloc[-1]
-    assert row["A"] == pytest.approx(1.0 / 3.0)
-    assert row["B"] == pytest.approx(-0.5 / 3.0)
-    assert row["C"] == pytest.approx(0.0)
-
     active = compute_minimal_pure_ts_targets(
-        signal, ret1, eligible, dominant, dates[20], holding_days=1, active_only=True, partition="research",
+        signal, ret1, eligible, dominant, dates[20], holding_days=1, partition="research",
     )
     row_act = active.weights.iloc[-1]
     assert row_act.abs().sum() == pytest.approx(1.0)
     assert row_act["A"] == pytest.approx(2.0 / 3.0)
     assert row_act["B"] == pytest.approx(-1.0 / 3.0)
     assert row_act["C"] == pytest.approx(0.0)
+
+    # 广度确认：同号保留分位信号，反号或为零记 0，任一缺失则缺失。
+    hist = pd.bdate_range("2017-01-02", periods=200)
+    raw_id = pd.DataFrame({"A": np.r_[np.linspace(-1, 0, 199), 1.0],
+                           "B": np.r_[np.linspace(-1, 0, 199), 1.0],
+                           "C": np.r_[np.linspace(-1, 0, 199), 1.0],
+                           "D": np.r_[np.linspace(-1, 0, 199), 1.0]}, index=hist)
+    breadth = pd.DataFrame({"A": 0.3, "B": -0.3, "C": 0.0, "D": np.nan}, index=hist)
+    last = breadth_confirmed(trailing_percentile_signal(raw_id), breadth).iloc[-1]
+    assert last["A"] == pytest.approx(1.0)
+    assert last["B"] == 0.0 and last["C"] == 0.0
+    assert np.isnan(last["D"])

@@ -1,8 +1,4 @@
-"""下载商品主力合约存续期交易参数与涨跌停价，覆盖换月后的旧合约。
-
-    python -m download.getExecutionParameters --partition research
-    python -m download.getExecutionParameters --partition oos
-"""
+"""下载合约存续期内的历史交易参数和涨跌停价，覆盖换月后的旧合约。"""
 from __future__ import annotations
 
 import argparse

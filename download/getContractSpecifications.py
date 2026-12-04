@@ -1,11 +1,4 @@
-"""Download expired-contract specifications independently of commission coverage.
-
-    python -m download.getContractSpecifications --start-date 20100104 --end-date 20211231
-
-Each dated row describes the actual expired contract, not its renamed modern
-underlying. This matters when old and new contract sizes overlap (TC versus ZC,
-ME versus MA, RO versus OI). No current-contract substitute is permitted.
-"""
+"""按实际合约下载历史规格，覆盖缺少手续费记录的合约。"""
 from __future__ import annotations
 
 import argparse

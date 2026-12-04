@@ -9,7 +9,6 @@ TAIL_SHARE = 0.10
 STRATEGY_ID = "sticky_net"
 MAIN_BOOK = "STICKY_NET"
 LABEL = "粘性净多"
-EQUITY_CURVE_FILE = "equity_curves.csv"
 
 
 def build_targets(panel: pd.DataFrame, _bars: pd.DataFrame, start: pd.Timestamp,

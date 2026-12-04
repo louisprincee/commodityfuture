@@ -5,16 +5,12 @@ import pytest
 
 
 def test_forward_return_uses_signal_day_contract_at_next_two_opens():
-    from research.ic.study import forward_open_returns, return_matrix, forward_returns
+    from research.ic.labels import return_matrix, forward_returns
 
     days = pd.DatetimeIndex(["2021-12-24", "2021-12-27", "2021-12-28", "2021-12-29"])
     dominant = pd.Series(["OLD", "NEW", "LATER", "LATER"], index=days)
     opens = pd.Series([100.0, 108.0, 400.0, 420.0], index=pd.MultiIndex.from_tuples(
         [("OLD", days[1]), ("OLD", days[2]), ("NEW", days[2]), ("NEW", days[3])]))
-    labels = forward_open_returns(dominant, opens)
-    assert labels.at[days[0], "entry_contract"] == "OLD"
-    assert labels.at[days[0], "forward_return"] == pytest.approx(.08)
-    assert labels.iloc[-2:]["forward_return"].isna().all()
     forward = forward_returns(return_matrix(dominant.to_frame("A"), opens), 1)
     assert forward.iloc[0, 0] == pytest.approx(.08)
     assert forward.iloc[1, 0] == pytest.approx(.05)
@@ -22,7 +18,7 @@ def test_forward_return_uses_signal_day_contract_at_next_two_opens():
 
 
 def test_multi_day_forward_return_compounds_only_complete_windows():
-    from research.ic.study import forward_returns
+    from research.ic.labels import forward_returns
 
     dates = pd.bdate_range("2021-12-01", periods=10)
     returns = pd.DataFrame({"A": [0.9, .01, .02, .03, .04, .05, .06, .07, .08, .09]}, index=dates)
@@ -188,13 +184,11 @@ def rank_tables():
 
 @pytest.mark.parametrize('side', ['L', 'S'])
 def test_partial_missing_disclosed_changes_poison_the_side_and_signal(side):
-    from research.factors.member import daily_position_flow, spider_signal, disclosed_change_sum, profile_factors
+    from research.factors.member import daily_position_flow, disclosed_change_sum, profile_factors
 
     tables, market = rank_tables()
     tables[f'd{side}'].iloc[0, 1] = np.nan
     assert pd.isna(daily_position_flow(tables, market.oi).iloc[0])
-    assert pd.isna(spider_signal(tables, active_only=False).iloc[0])
-    assert pd.isna(spider_signal(tables, active_only=True).iloc[0])
     profiles = profile_factors(tables, market)
     assert pd.isna(profiles.FLOW_CONTROL.iloc[0])
     assert pd.isna(disclosed_change_sum(tables, side).iloc[0])
@@ -203,72 +197,20 @@ def test_partial_missing_disclosed_changes_poison_the_side_and_signal(side):
 
 
 def test_structural_offlist_missing_does_not_poison_and_stray_changes_are_ignored():
-    from research.factors.member import daily_position_flow, spider_signal
+    from research.factors.member import daily_position_flow
 
     tables, market = rank_tables()
     assert daily_position_flow(tables, market.oi).iloc[0] == pytest.approx(.09)
-    assert spider_signal(tables, active_only=False).iloc[0] == 1
     tables['dL'].loc[:, 'offlist'] = -1000.
     tables['dS'].loc[:, 'offlist'] = 1000.
     assert daily_position_flow(tables, market.oi).iloc[0] == pytest.approx(.09)
-    assert spider_signal(tables, active_only=False).iloc[0] == 1
 
     tables, market = rank_tables()
     tables['dL'].iloc[:, :2] = 0.
     tables['dS'].iloc[:, :2] = 0.
     assert daily_position_flow(tables, market.oi).iloc[0] == 0
-    assert spider_signal(tables, active_only=False).iloc[0] == 0
     tables['L'].iloc[:] = np.nan
     assert pd.isna(daily_position_flow(tables, market.oi).iloc[0])
-    assert pd.isna(spider_signal(tables, active_only=False).iloc[0])
-
-
-def test_active_intersection_ignores_inactive_unknown_changes_but_needs_each_side():
-    from research.factors.member import spider_signal
-
-    tables, _ = rank_tables()
-    tables['V'].loc[:, 'b'] = np.nan
-    tables['dL'].loc[:, 'b'] = np.nan
-    assert pd.isna(spider_signal(tables, active_only=False).iloc[0])
-    assert spider_signal(tables, active_only=True).iloc[0] == 1
-    tables['S'].loc[:, 'a'] = np.nan
-    assert pd.isna(spider_signal(tables, active_only=True).iloc[0])
-
-
-def contract_ranks():
-    dates = pd.bdate_range('2010-01-04', periods=2)
-    ranks = pd.DataFrame([
-        {'trading_date': date, 'contract': 'A1001', 'side': side,
-         'member_name': member, 'volume': volume, 'volume_change': change}
-        for date in dates
-        for side, member, volume, change in [
-            ('long', 'a', 40., 5.), ('long', 'b', 20., 2.),
-            ('short', 'a', 10., -1.), ('short', 'b', 15., -1.)]
-    ])
-    contracts = pd.DataFrame({'date': dates, 'contract': 'A1001', 'open_interest': 100.})
-    return ranks, contracts, dates
-
-
-def test_contract_partial_missing_change_keeps_net_share_but_no_direction():
-    from research.factors.member import kaiyuan
-
-    ranks, contracts, dates = contract_ranks()
-    ranks.loc[1, 'volume_change'] = np.nan
-    out = kaiyuan(ranks, contracts, dates)
-    assert pd.isna(out.K_DB.iloc[0])
-    assert out.K_DS.iloc[0] == -2
-    assert pd.isna(out.SPIDER_FREE.iloc[0])
-    assert pd.isna(out.SPIDER_HOLIDAY.iloc[0])
-    assert out.K_NET_SHARE.iloc[0] == pytest.approx(.35)
-    assert out.SPIDER_FREE.iloc[1] == 1
-
-    ranks, contracts, dates = contract_ranks()
-    ranks.loc[1, 'volume'] = np.nan
-    ranks['volume_change'] = 0.
-    out = kaiyuan(ranks, contracts, dates)
-    assert pd.isna(out.K_NET_SHARE.iloc[0])
-    assert out.K_DB.iloc[0] == out.K_DS.iloc[0] == 0
-    assert out.SPIDER_FREE.iloc[0] == 0
 
 
 def fixture(days=65):
@@ -455,15 +397,6 @@ def test_cumulative_ic_chart_is_written(tmp_path):
     assert out.is_file() and out.stat().st_size > 0
 
 
-def test_rank_composite_averages_percentile_ranks_on_common_names():
-    from research.factors.member import rank_composite
-
-    a = pd.DataFrame([[1., 2., 3., 4.]], columns=list("wxyz"))
-    b = pd.DataFrame([[4., 3., np.nan, 1.]], columns=list("wxyz"))
-    combined = rank_composite(a, b)
-    assert np.isnan(combined.loc[0, "y"])
-    assert combined.loc[0, ["w", "x", "z"]].tolist() == pytest.approx([(1 / 3 + 1) / 2, (2 / 3 + 2 / 3) / 2, (1 + 1 / 3) / 2])
-
 
 def test_trailing_percentile_signal_excludes_today_and_needs_history():
     from research.factors.member import trailing_percentile_signal
@@ -564,39 +497,10 @@ def test_timeseries_flow_experiment_uses_fixed_windows_and_no_future_values():
         pd.testing.assert_frame_equal(signals[name].iloc[:cut + 1], changed[name].iloc[:cut + 1])
 
 
-def test_ols_hac_intercept_only_matches_mean_inference():
-    from research.ic.statistics import mean_inference, ols_hac
-
-    rng = np.random.default_rng(3)
-    y = pd.Series(rng.normal(.001, .01, 500)).cumsum().diff().fillna(0)
-    empty = pd.DataFrame(index=y.index)
-    fit = ols_hac(y, empty, 20)
-    stats = mean_inference(y, 20)
-    assert fit.loc["const", "coef"] == pytest.approx(stats["mean_ic"])
-    assert fit.loc["const", "se"] == pytest.approx(stats["hac_se"])
-    x = pd.DataFrame({"m": rng.normal(size=500)}, index=y.index)
-    beta = ols_hac(2 * x["m"] + .5, x, 5)
-    assert beta.loc["m", "coef"] == pytest.approx(2) and beta.loc["const", "coef"] == pytest.approx(.5)
-
-
-def test_economic_bridge_runs_without_a_settings_file(tmp_path, monkeypatch):
-    from research.member import economic_bridge as M
-
-    out = tmp_path / "fresh"
-    monkeypatch.setattr(M, "OUT", out)
-
-    def build(jobs):
-        assert out.is_dir()
-        assert not list(out.iterdir())
-        raise RuntimeError("synthetic builder reached")
-
-    monkeypatch.setattr(M, "build_inputs", build)
-    with pytest.raises(RuntimeError, match="synthetic builder reached"):
-        M.run(1)
 
 
 def test_economic_signals_keep_neutral_zero_and_require_common_known_states():
-    from research.member.economic_bridge import economic_signals
+    from research.member.timeseries import economic_signals
 
     dates = pd.bdate_range("2018-01-02", periods=40)
     identity = pd.DataFrame(.8, index=dates, columns=["A", "B"])
@@ -618,7 +522,7 @@ def test_economic_signals_keep_neutral_zero_and_require_common_known_states():
 
 
 def test_breadth_research_rejects_holdout_before_transformations():
-    from research.member.economic_bridge import economic_signals
+    from research.member.timeseries import economic_signals
     from src.config import HoldoutViolation
 
     frame = pd.DataFrame({"A": [1.]}, index=pd.to_datetime(["2022-01-04"]))
@@ -626,57 +530,18 @@ def test_breadth_research_rejects_holdout_before_transformations():
         economic_signals(frame, frame, frame)
 
 
-def test_cta_stability_layers_enforce_asymmetry_caps_buffer_and_holdout():
-    from research.member.ts_cta_stability import (
-        apply_deadband_buffer,
-        apply_risk_caps_row,
-        build_descriptive_weights,
-        compute_signal_layers,
-    )
-    from src.config import HoldoutViolation
+def test_timeseries_studies_share_one_input_load(monkeypatch, tmp_path):
+    from research.member import timeseries as M
 
-    oos_frame = pd.DataFrame({"A": [1.0]}, index=pd.to_datetime(["2022-01-04"]))
-    with pytest.raises(HoldoutViolation):
-        compute_signal_layers(oos_frame, oos_frame, oos_frame, oos_frame, oos_frame, oos_frame)
-
-    dates = pd.bdate_range("2018-01-02", periods=30)
-    cols = ["CU", "AL", "RB", "HC", "AU"]
-    base = pd.DataFrame(0.0, index=dates, columns=cols)
-    ret1 = base.copy()
-    ret1.iloc[0::2] = 0.01
-    ret1.iloc[1::2] = -0.01
-
-    raw_id = pd.DataFrame({"CU": 0.2, "AL": -0.2, "RB": 0.2, "HC": -0.2, "AU": 0.2}, index=dates)
-    ts_id = pd.DataFrame({"CU": 0.4, "AL": 0.4, "RB": -0.8, "HC": -0.4, "AU": 0.4}, index=dates)
-    ts_acc = pd.DataFrame({"CU": 0.8, "AL": 0.8, "RB": 0.8, "HC": -0.8, "AU": 0.8}, index=dates)
-    ts_brd = pd.DataFrame({"CU": 0.6, "AL": 0.6, "RB": 0.6, "HC": -0.6, "AU": -0.6}, index=dates)
-    roll_y = pd.DataFrame({"CU": 0.1, "AL": 0.1, "RB": 0.1, "HC": 0.1, "AU": 0.1}, index=dates)
-
-    layers, common, vol = compute_signal_layers(raw_id, ts_id, ts_acc, ts_brd, roll_y, ret1)
-    assert not common.iloc[:19].any().any()
-    last = common.index[-1]
-    assert layers["L1_FLOW_PULSE"].loc[last, "AU"] == 0.0
-    assert layers["L1_FLOW_PULSE"].loc[last, "CU"] == pytest.approx(0.7)
-    assert layers["L2_ASYM_ID_GATE"].loc[last, "CU"] == pytest.approx(0.7)
-    assert layers["L2_ASYM_ID_GATE"].loc[last, "AL"] == pytest.approx(0.35)
-    assert layers["L2_ASYM_ID_GATE"].loc[last, "RB"] == 0.0
-    assert layers["L2_ASYM_ID_GATE"].loc[last, "HC"] == pytest.approx(-0.7)
-    assert layers["L3_CARRY_REGIME"].loc[last, "HC"] == pytest.approx(-0.35)
-    assert layers["L3_CARRY_REGIME"].loc[last, "CU"] == pytest.approx(0.7)
-
-    # Risk cap invariants: symbol <= 0.15, sector <= 0.35, |net| <= 0.35, gross <= 1.0
-    sectors = ["base_metals", "base_metals", "ferrous", "ferrous", "precious_metals"]
-    capped = apply_risk_caps_row(np.array([0.4, 0.3, 0.1, -0.05, 0.15]), sectors)
-    assert np.max(np.abs(capped)) <= 0.15 + 1e-12
-    assert np.sum(np.abs(capped[:2])) <= 0.35 + 1e-12
-    assert abs(np.sum(capped)) <= 0.35 + 1e-12
-    assert np.sum(np.abs(capped)) <= 1.0 + 1e-12
-
-    # Deadband keeps tiny jitters frozen and exits cleanly
-    w_df = pd.DataFrame({"CU": [0.20, 0.22, 0.00], "AL": [-0.20, -0.22, 0.00]}, index=dates[:3])
-    buf = apply_deadband_buffer(w_df, rel_tol=0.25)
-    assert buf.iloc[1, 0] == pytest.approx(0.20)
-    assert buf.iloc[2, 0] == 0.0
-
-    weights = build_descriptive_weights(layers, vol, {c: s for c, s in zip(cols, sectors)})
-    assert len(weights) == 6
+    loads, runs = [], []
+    monkeypatch.setattr(M.C, "RUNS_DIR", tmp_path)
+    monkeypatch.setattr(M, "build_inputs", lambda jobs: loads.append(jobs) or "inputs")
+    monkeypatch.setattr(M, "STUDIES", {
+        name: ((lambda out, inputs, name=name: runs.append((name, out, inputs))), folder)
+        for name, (_, folder) in M.STUDIES.items()})
+    monkeypatch.setattr("sys.argv", ["timeseries", "--jobs", "3"])
+    M.main()
+    base = tmp_path / "research" / "member_timeseries"
+    assert loads == [3]
+    assert runs == [("core", base, "inputs"), ("flow", base / "flow_experiment", "inputs"),
+                    ("breadth", base / "economic_bridge", "inputs")]

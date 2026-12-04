@@ -1,12 +1,7 @@
-"""当前粘性净多、持仓流与身份因子研究（2011–2021，2010 预热）。
-完整检验族保存为 full_*.csv，报告表格和图形仅展示保留因子。
-
-规格、符号与检验族在看到结果之前写入 PROTOCOL。只计算因子与 IC，不构造仓位。
-"""
+"""检验粘性净多、席位身份、持仓流和拥挤度。完整检验族保存为 full_*.csv。"""
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 import numpy as np
@@ -19,40 +14,16 @@ from research.factors.member import (
     CROWDING_META, EXTENSION_META, FOLLOWUP_META, extension_factors, market_inputs, member_tables,
 )
 from research.ic.statistics import fixed_bh, mean_inference, rank_corr, rank_residual
-from research.ic.study import forward_returns, return_matrix
+from research.ic.labels import forward_returns, return_matrix
 from research.member.review import (
     END, HORIZONS, MIN_DAYS, MIN_NAMES, PERIODS, START,
-    evaluate_factors, plot_redefinition_ic, save_factor_view,
+    evaluate_factors, plot_redefinition_ic, save_factor_view, timeseries_summary,
     _FONTS, _INK, _MUTED, _GRID, _SURFACE,
 )
 
 OUT_NAME = "member_extensions"
 BASELINE = "STICKY_NET_SHARE"
 BASELINE_META = {BASELINE: {"family": "baseline", "sign": 1, "description": "Original sticky net share."}}
-PROTOCOL = {
-    "declared": "2026-11-26, before any extension or 2011-2021 crowding result was computed",
-    "window": f"{START}..{END}, 2010 warm-up, research partition only",
-    "universe": "shared member universe (src.data.member_universe), top-20 rank tables",
-    "labels": "actual-contract open-to-open forward returns, horizons 1/5/10/20",
-    "extension_primary": "6 full-period h10 cross-sectional IC tests, BH within the 6",
-    "extension_full": "6 factors x 4 horizons x 3 periods XS + per-symbol TS, BH within family",
-    "extension_residual_primary": "6 full-period h10 residual IC tests controlling STICKY_NET_SHARE, BH within the 6",
-    "crowding_primary": "CROWD1/2/3 reversal sign, full-period h1 and h5 cross-sectional IC (6 tests), BH within the 6",
-    "crowding_full": "h1/h5 x 3 periods XS + per-symbol TS, BH within family",
-    "min_names": MIN_NAMES, "min_days": MIN_DAYS, "exploratory": True,
-    "factors": {name: meta["description"] for name, meta in {**EXTENSION_META, **CROWDING_META}.items()},
-}
-FOLLOWUP_PROTOCOL = {
-    "declared": "2026-11-26, after the extension IC and account results, before any follow-up result was computed",
-    "window": PROTOCOL["window"],
-    "followup_primary": "STICKY_PERSIST_IDENTITY and STICKY_FLOW5 full-period h10 cross-sectional IC, BH within the 2",
-    "followup_full": "2 factors x 4 horizons x 3 periods XS + per-symbol TS, BH within family",
-    "followup_residual_primary": "2 full-period h10 residual IC tests controlling STICKY_NET_SHARE, BH within the 2",
-    "seat_mask_choice": "intersection of STICKY_PERSIST and STICKY_IDENTITY masks, chosen after a coverage-only check "
-                        "(98.6% of symbol-days with a qualifying seat, no returns used)",
-    "exploratory": True,
-    "factors": {name: meta["description"] for name, meta in FOLLOWUP_META.items()},
-}
 FOLLOWUP_SERIES = (
     (BASELINE, "原粘性净多（基线）", "#7a8a96"),
     ("STICKY_PERSIST_IDENTITY", "持久长期粘性身份", "#B76569"),
@@ -105,20 +76,6 @@ def residual_incremental(scores: dict[str, pd.DataFrame], labels: dict[int, pd.D
     result["q_primary"] = fixed_bh(result.loc[primary, "p"]).reindex(result.index)
     result["q_all"] = fixed_bh(result.p)
     return result
-
-
-def timeseries_summary(ts: pd.DataFrame) -> pd.DataFrame:
-    """逐品种时序 IC 的横向汇总：均值、可估品种数与 q < 0.05 的正负个数。"""
-    usable = ts.loc[ts.ic.notna()]
-    grouped = usable.groupby(["factor", "horizon", "period"])
-    return pd.DataFrame({
-        "mean_ts_ic": grouped.ic.mean(),
-        "median_ts_ic": grouped.ic.median(),
-        "symbols": grouped.size(),
-        "positive_share": grouped.ic.apply(lambda x: x.gt(0).mean()),
-        "significant_positive": grouped.apply(lambda x: int((x.q_all.lt(.05) & x.ic.gt(0)).sum()), include_groups=False),
-        "significant_negative": grouped.apply(lambda x: int((x.q_all.lt(.05) & x.ic.lt(0)).sum()), include_groups=False),
-    }).reset_index()
 
 
 def plot_crowding_ic(daily: pd.DataFrame, summary: pd.DataFrame,
@@ -183,7 +140,6 @@ def plot_crowding_ic(daily: pd.DataFrame, summary: pd.DataFrame,
 def run(out: Path, jobs: int = 8) -> None:
     C.assert_research_only(out)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "protocol.json").write_text(json.dumps(PROTOCOL, ensure_ascii=False, indent=2))
     scores, labels = build_inputs(jobs)
 
     extension = {name: scores[name] for name in (BASELINE, *EXTENSION_META)}
@@ -204,7 +160,6 @@ def run(out: Path, jobs: int = 8) -> None:
     c_ts_summary.to_csv(out / "crowding_timeseries_summary.csv", index=False)
     plot_crowding_ic(c_daily, c_summary, c_ts_summary, out / "crowding_ic.png")
 
-    (out / "followup_protocol.json").write_text(json.dumps(FOLLOWUP_PROTOCOL, ensure_ascii=False, indent=2))
     followup = {name: scores[name] for name in (BASELINE, *FOLLOWUP_META)}
     f_summary, f_daily, f_ts = evaluate_factors(followup, labels, {**BASELINE_META, **FOLLOWUP_META})
     f_summary.to_csv(out / "followup_ic.csv", index=False)

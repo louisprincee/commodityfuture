@@ -1,10 +1,4 @@
-"""下载商品期货逐合约日行情、主力/次主力映射、主次展期收益、仓单、现货基准与会员持仓排名。
-
-    python -m download.getExternal --start-date 20100101 --end-date 20251231
-
-研究期写入 data/research/daily/，2022–2025 写入 data/oos/daily/；
-每个数据项在 coverage.json 记录已覆盖区间，重跑只补缺口。
-"""
+"""下载商品期货日行情、主力映射及会员排名等数据，按已有覆盖区间补缺。"""
 from __future__ import annotations
 
 import argparse

@@ -1,47 +1,49 @@
-"""极简纯会员时序 1A（活跃归一）：身份分位 × 广度同号确认，在活跃信号间归一至 2x，10 日分批。"""
+"""对持久身份分位做广度同号确认，按 1/RV20 缩放并在活跃信号间归一，分批持有 10 日。"""
+import numpy as np
 import pandas as pd
 
+from src import config as C
+from research.factors.member import breadth_confirmed, load_member_history, trailing_percentile_signal
 from strategies import Targets
-from strategies.member_ts.common import build_minimal_ts_targets
+from strategies.common import hold_cohorts
 
 STRATEGY_ID = "ts_id_breadth_active_10d"
 MAIN_BOOK = "TS_ID_BREADTH_ACTIVE_10D"
-LABEL = "极简1A · 身份+广度(满额)"
-EQUITY_CURVE_FILE = "equity_curves.csv"
+LABEL = "持久身份分位 + 广度确认"
 HOLDING_DAYS = 10
 DIRECTIONAL = True
-RESEARCH_PROTOCOL = {
-    "declared": "2026-12-03, active-normalized pure-TS Rule 1A (zero thresholds/caps/deadband); research only",
-    "rule": "EB_ID_BREADTH * (1/RV20) normalized by active gross sum |s/RV20|, 10d overlapping cohorts, "
-            "target multiplier 2.0, unified 20% equity name cap.",
-    "window": "2011-01-04..2021-12-31 with 2010 warm-up; no OOS access.",
-}
-OOS_PROTOCOL = {
-    "declared": "2026-12-03, frozen pre-OOS evaluation protocol prior to any 2022-2025 TS_ID_BREADTH_ACTIVE_10D run",
-    "strategy_id": STRATEGY_ID,
-    "main_book": MAIN_BOOK,
-    "rule": "EB_ID_BREADTH = TS_IDENTITY (500d trailing percentile in [-1, 1] on STICKY_PERSIST_IDENTITY) "
-            "when same sign as raw sticky_flow_breadth else 0; weights = (signal / RV20) / sum(|signal / RV20|), "
-            "10d overlapping cohorts, target multiplier 2.0, unified 20% equity name cap, 50% margin cap, "
-            "1-tick slippage primary (2-tick sensitivity).",
-    "window": "research=2011-01-04..2021-12-31 (2010 warmup), oos=2022-01-04..2025-12-31, "
-              "continuous=2011-01-04..2025-12-31.",
-    "primary_hypothesis": "Two-sided 20-lag Newey-West HAC t-test of daily OOS (2022-2025) 1-tick net return "
-                          "spread (TS_ID_BREADTH_ACTIVE_10D minus LONG_ONLY_BMK), alpha = 0.05.",
-    "multiplicity_caveats": (
-        "1) Selected from 4 minimal pure-TS candidates evaluated on 2011-2021 research "
-        "(TS_ID_BREADTH_10D, TS_ID_BREADTH_ACTIVE_10D, TS_TREND_BREADTH_10D, TS_TREND_BREADTH_ACTIVE_10D), "
-        "informed by research-only TS CTA stability diagnostics. "
-        "2) Prior retired TS prototypes (TS_HYST_VETO and TS_FLOW_CTA_10D) accessed 2022-2025 OOS on the same "
-        "STICKY_PERSIST_IDENTITY / sticky_flow_breadth member-rank family before simplification."
-    ),
-    "no_revision": "No signal, universe, volatility scaling, normalization, holding period, multiplier, or cap "
-                   "changes permitted after viewing 2022-2025 OOS results.",
-}
-
 
 def build_targets(panel: pd.DataFrame, _bars: pd.DataFrame, start: pd.Timestamp,
                   partition: str, jobs: int) -> Targets:
-    return build_minimal_ts_targets(
-        panel, start, partition, jobs, mode="id_breadth", holding_days=HOLDING_DAYS, active_only=True,
-    )
+    raw, dominant, eligible = load_member_history(
+        panel, start, jobs, partition, ("STICKY_PERSIST_IDENTITY", "STICKY_FLOW_BREADTH"))
+    signal = breadth_confirmed(trailing_percentile_signal(raw["STICKY_PERSIST_IDENTITY"]),
+                               raw["STICKY_FLOW_BREADTH"])
+    ret1 = panel.pivot(index="date", columns="symbol", values="ret1").reindex_like(eligible)
+    return signal_targets(signal, ret1, eligible, dominant, start, partition=partition)
+
+
+def signal_targets(signal: pd.DataFrame, ret1: pd.DataFrame, eligible: pd.DataFrame, dominant: pd.DataFrame,
+                   start: pd.Timestamp, *, holding_days: int = HOLDING_DAYS,
+                   partition: str = "research") -> Targets:
+    """信号乘以 1/RV20（下限 0.5%），在当日活跃品种间按总名义归一，再分批持有。"""
+    if partition == "research":
+        C.assert_no_holdout_dates(signal.index, "时序策略信号")
+    elif partition not in ("oos", "combined"):
+        raise ValueError(f"未知分区 {partition}")
+    vol = ret1.reindex_like(signal).rolling(20, min_periods=20).std().clip(lower=0.005)
+    common = eligible.reindex_like(signal).fillna(False) & np.isfinite(signal) & np.isfinite(vol)
+    weighted = (signal.clip(-1.0, 1.0) / vol).where(common, 0.0).fillna(0.0)
+    fresh = weighted.div(weighted.abs().sum(axis=1).replace(0.0, np.nan), axis=0).fillna(0.0)
+    held = hold_cohorts(fresh, holding_days).loc[start:]
+    if partition == "oos":
+        C.assert_oos_dates(held.index, "时序策略目标")
+    on_held = held.reindex(common.index)
+    selection = pd.DataFrame({
+        "candidates": common.sum(axis=1),
+        "long_slots": on_held.gt(0).sum(axis=1),
+        "short_slots": on_held.lt(0).sum(axis=1),
+        "net_unit_weight": on_held.sum(axis=1),
+        "gross_unit_weight": on_held.abs().sum(axis=1),
+    }).loc[start:].rename_axis("date").reset_index()
+    return Targets(held, dominant, selection)

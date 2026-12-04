@@ -1,12 +1,4 @@
-"""按主力合约逐日下载商品期货手续费与成本换算所需规格，写成 fee_history.csv。
-
-    python -m download.getFeeHistory --partition research
-    python -m download.getFeeHistory --partition oos
-
-写入 data/{research,oos}/execution/fee_history.csv。
-保存历史手续费、合约乘数与合约最小变动价位。米筐部分交易所早期手续费缺失，
-读取方须显式处理；tick 情景不等同于盘口价差或冲击成本。
-"""
+"""按主力合约逐日下载历史手续费和合约规格，写入 fee_history.csv。"""
 from __future__ import annotations
 
 import argparse

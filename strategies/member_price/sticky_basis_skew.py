@@ -13,7 +13,6 @@ HOLDING_DAYS = 10
 STRATEGY_ID = "sticky_basis_skew"
 MAIN_BOOK = "STICKY_BASIS_SKEW"
 LABEL = "粘性净多 + 基差动量 + 负偏度"
-EQUITY_CURVE_FILE = "equity_curves.csv"
 
 RANKED_FACTORS = ("BASIS_MOM_242", "NEG_SKEW_242", "STICKY_NET_SHARE")
 

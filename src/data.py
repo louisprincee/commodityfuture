@@ -1,8 +1,6 @@
 """读取米筐商品期货日频数据，构建主次合约日面板和时点流动性池。"""
 from __future__ import annotations
 
-import os
-import re
 import hashlib
 import json
 from pathlib import Path

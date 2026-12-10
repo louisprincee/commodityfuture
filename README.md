@@ -67,3 +67,19 @@ PYTHONDONTWRITEBYTECODE=1 python -m download.getContractSpecifications --start-d
 - 凭证只由鉴权函数读取，不输出、不提交；不改写原始行情与排名记录；不添加未经批准的新依赖。
 - 本地 `data/`、`runs/` 已通过 `.gitignore` 忽略，克隆后可通过上述入口重新生成。
 - 逐合约行情和执行参数直接从分区源文件读取，合并表在当前 Python 进程内复用。
+
+## CTA 报告的动量研究与画图
+
+第 4.4、4.5 节和 CTA 敏感性图的可运行入口：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python -m backtest.cta_diagnostics --check-sensitivity
+PYTHONDONTWRITEBYTECODE=1 python -m research.member.momentum
+PYTHONDONTWRITEBYTECODE=1 python -m research.member.cta_plots
+```
+
+有父级 `backtest_cta_pack` 时，第一步校验原账本、导出冻结信号和实际开盘收益，重建固定动量组合，并对照原参数实验。没有外部框架时，使用本仓库 `runs/strategies/cta_member/` 的 `research_inputs.npz`、`account_weights.npz` 和逐日 CSV 检查点重放；因此迁移时需同时保留这些输入，单独克隆代码不包含外部数据。
+
+研究层不构造仓位。`research.member.momentum` 计算收益回归、共同样本残差 IC、组内价差和直接的动量延续检验；`--plot-only` 可只重画。完整检验记录为 `full_momentum_*.csv`，结果均是对已读样本的探索性复核。
+
+参数实验的原始目标权重没有随单位结果提供。脚本保留原逐日结果作为检查点，重算汇总、费用压力和全部报告图；重建规则的差异写入 `sensitivity_reproduction_check.csv`，不把它冒充原程序的完全恢复。动量控制组合与原拷入汇总的差异在 `momentum_reproduction_check.csv`。现役策略规则未改变。

@@ -10,6 +10,8 @@ __pycache__/
 config/rqdata.env
 *.pem
 *.key
+*.pptx
+*.pdf
 
 # 原始行情、中间面板与研究运行产物留在本地
 /data/

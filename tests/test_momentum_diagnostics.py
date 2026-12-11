@@ -65,3 +65,16 @@ def test_missing_flow_never_changes_identity_candidates():
     plain=member_diagnostic_weights(*args,book='persist_identity')
     veto=member_diagnostic_weights(*args,book='persist_identity_flow_veto')
     np.testing.assert_allclose(plain,veto)
+
+
+def test_label_quote_mask_uses_mapping_when_input_has_no_contract_column(tmp_path):
+    from backtest.cta_diagnostics import quote_availability
+    dates=pd.date_range('2022-01-03',periods=3)
+    data=pd.DataFrame({('AG','open'):[1.,1.,1.]},index=dates)
+    data.columns=pd.MultiIndex.from_tuples(data.columns)
+    mapping=pd.DataFrame({'AG':['AG2206']*3},index=dates)
+    directory=tmp_path/'oos/daily/contracts';directory.mkdir(parents=True)
+    frame=pd.DataFrame({'open':[5.,6.,7.]},index=pd.MultiIndex.from_product([['AG2206'],dates],names=['order_book_id','date']))
+    frame.to_pickle(directory/'AG2206.pkl')
+    mask=quote_availability(data,tmp_path,mapping)
+    assert mask.AG.tolist()==[True,True,False]

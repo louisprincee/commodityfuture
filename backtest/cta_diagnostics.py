@@ -29,7 +29,11 @@ def quote_availability(data, data_root, stitched=None):
     """预测标签不继承框架将未知收益填零的约定。只读真实同合约报价。"""
     dates=data.index;next_dates=pd.Series(dates,index=dates).shift(-1)
     symbols=data.columns.get_level_values(0).unique()
-    maps=data.xs('dominant_id',axis=1,level=1).copy()
+    if 'dominant_id' in data.columns.get_level_values(1):
+        maps=data.xs('dominant_id',axis=1,level=1).copy()
+    else:
+        # 框架输入不含主力代码时，完全使用传入的真实合约映射
+        maps=pd.DataFrame(np.nan,index=dates,columns=symbols,dtype=object)
     if stitched is not None:
         # WH/WS, OI/RO, MA/ME etc. retain actual historical contract codes.
         # Vendor 88 identifiers do not cover all pre-rename observations.
@@ -51,6 +55,15 @@ def quote_availability(data, data_root, stitched=None):
     return valid
 
 
+def dominant_map(panel,symbols):
+    """研究期用日面板的真实主力代码（含更名前合约），2022–2025 用米筐 rank1 主力；两段日期不重叠。"""
+    from src.data import load_dominant
+    research=panel.pivot(index='date',columns='symbol',values='c1_contract')
+    oos=pd.DataFrame({s:load_dominant(s,1,'oos') for s in symbols})
+    assert research.index.max()<oos.index.min()
+    return pd.concat([research,oos.reindex(columns=research.columns.union(oos.columns))])
+
+
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--source-root',type=Path,default=Path('../backtest_cta_pack'))
@@ -58,6 +71,7 @@ def main():
     ap.add_argument('--check-sensitivity',action='store_true',help='重建既定24项参数网格，只对比，不覆盖单位拷入的日收益')
     args=ap.parse_args();source=args.source_root.resolve();out=args.output;out.mkdir(parents=True,exist_ok=True)
     inp=source/'data/member_daily_input.pkl';factor=source/'20100101-20251231/member_factors_20100101-20251231.npz'
+    if not factor.exists():factor=source/'member_factors_20100101-20251231.npz'
     if not inp.exists():
         replay_checkpoint(out)
         if args.check_sensitivity:check_sensitivity(out)
@@ -122,7 +136,7 @@ def main():
     # Keep it for account reproduction, mark it unavailable in predictive labels.
     panel_path=Path(__file__).resolve().parents[1]/'runs/research/panel/daily_panel.parquet'
     panel=pd.read_parquet(panel_path,columns=['date','symbol','c1_contract'])
-    valid=quote_availability(data,Path(__file__).resolve().parents[1]/'data',panel.pivot(index='date',columns='symbol',values='c1_contract'))
+    valid=quote_availability(data,Path(__file__).resolve().parents[1]/'data',dominant_map(panel,symbols))
     label_returns=returns.where(valid);label_returns.iloc[-1]=np.nan
     pd.DataFrame({'symbol':symbols,'valid_quote_days':valid.sum().reindex(symbols).to_numpy(),
                   'eligible_but_quote_missing':(eligible&~valid).sum().reindex(symbols).to_numpy()}).to_csv(out/'label_quote_coverage.csv',index=False)

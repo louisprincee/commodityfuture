@@ -45,7 +45,7 @@ PYTHONDONTWRITEBYTECODE=1 python -m download.getContractSpecifications --start-d
 | `research/ic/` | IC、收益标签、HAC 与 BH |
 | `research/member/` | 2011–2021 会员研究入口 |
 | `strategies/member/` | 纯会员截面策略 |
-| `strategies/member_price/` | `sticky_basis_skew` |
+| `strategies/member_price/` | `sticky_basis_skew`、`identity_basis_skew` |
 | `backtest/engine.py` | 整数手非交割回测与策略对比总入口 |
 | `docs/research.md` | 唯一活跃研究报告 |
 | `tests/` | 合成数据单元测试 |

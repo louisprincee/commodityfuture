@@ -11,11 +11,13 @@ RUNS_DIR = Path(_os.environ.get("CF_RUNS_ROOT", PROJECT_ROOT / "runs"))
 CONFIG_DIR = Path(_os.environ.get("CF_CONFIG_DIR", PROJECT_ROOT / "config"))
 
 PARTITIONS = ("research", "oos")
+# 2026 前推数据单独存放，不进入研究期/样本外两段的评价循环
+DATA_PARTITIONS = (*PARTITIONS, "forward")
 ARCHIVE_DIR = DATA_ROOT / "_archive"
 
 
 def partition_dir(partition: str, data_root: Path = DATA_ROOT) -> Path:
-    if partition not in PARTITIONS:
+    if partition not in DATA_PARTITIONS:
         raise HoldoutViolation(f"未知分区 {partition}")
     return Path(data_root) / partition
 
@@ -53,16 +55,20 @@ RESEARCH_START = _dt.date(2010, 1, 4)
 RESEARCH_END = _dt.date(2021, 12, 31)
 OOS_START = _dt.date(2022, 1, 1)
 DEFAULT_OOS_END = _dt.date(2025, 12, 31)
+# 2026 前推区间（用户 2026-12-21 指定）：只用于延长账户，规则不据此调整
+FORWARD_START = _dt.date(2026, 1, 1)
+FORWARD_END = _dt.date(2026, 12, 18)
 TRADING_DAYS_PER_YEAR = 242
 PARTITION_WINDOWS = {
     "research": (RESEARCH_START, RESEARCH_END),
     "oos": (OOS_START, DEFAULT_OOS_END),
 }
+DATA_WINDOWS = {**PARTITION_WINDOWS, "forward": (FORWARD_START, FORWARD_END)}
 
 
 def split_period(start: _dt.date, end: _dt.date) -> list[tuple[str, _dt.date, _dt.date]]:
     periods = []
-    for partition, (lower, upper) in PARTITION_WINDOWS.items():
+    for partition, (lower, upper) in DATA_WINDOWS.items():
         left, right = max(start, lower), min(end, upper)
         if left <= right:
             periods.append((partition, left, right))
@@ -117,6 +123,15 @@ def assert_no_holdout_dates(values, what: str = "data") -> None:
     ts = pd.to_datetime(pd.Index(values))
     if len(ts) and ts.max() > pd.Timestamp(RESEARCH_END):
         raise HoldoutViolation(f"{what} 含样本外日期 {ts.max().date()}")
+
+
+def assert_forward_dates(values, what: str = "data") -> None:
+    """前推日期必须落在 2026-01-01 至 2026-12-18。"""
+    import pandas as pd
+
+    ts = pd.to_datetime(pd.Index(values))
+    if len(ts) and (ts.min() < pd.Timestamp(FORWARD_START) or ts.max() > pd.Timestamp(FORWARD_END)):
+        raise HoldoutViolation(f"{what} 日期越出前推窗口: {ts.min().date()}..{ts.max().date()}")
 
 
 def assert_oos_dates(values, what: str = "data") -> None:

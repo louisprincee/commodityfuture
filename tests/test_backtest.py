@@ -9,7 +9,7 @@ from backtest import engine as P
 def test_registered_strategies_and_continuous_date_folder():
     assert set(P.MODULES) == {
         "sticky_net", "persist_identity", "persist_identity_flow_veto", "sticky_basis_skew",
-        "ts_id_breadth_active_10d",
+        "ts_id_breadth_active_10d", "identity_basis_skew",
     }
     assert P.COMPARISON_DIRS == {"member": "comparison", "member_ts": "comparison_ts"}
     assert [m.STRATEGY_ID for m in P.FAMILIES["member_ts"]] == ["ts_id_breadth_active_10d"]

@@ -17,7 +17,7 @@ from research.ic.statistics import mean_inference
 from strategies import Targets
 from strategies.common import HORIZON, NAME_CAP, TARGET_MULTIPLIER
 from strategies.member import persist_identity, persist_identity_flow_veto, sticky_net
-from strategies.member_price import sticky_basis_skew
+from strategies.member_price import identity_basis_skew, sticky_basis_skew
 from strategies.member_ts import ts_id_breadth_active_10d
 
 CAPITAL_CNY = 10_000_000
@@ -617,7 +617,7 @@ def plot_equity_drawdown(
 #   runs/strategies/benchmark/{research,oos,2011-2025,legacy_research}/
 #   runs/strategies/comparison/{research,oos,2011-2025,legacy_research}/
 FAMILIES = {"member": (sticky_net, persist_identity, persist_identity_flow_veto),
-            "member_price": (sticky_basis_skew,),
+            "member_price": (sticky_basis_skew, identity_basis_skew),
             "member_ts": (ts_id_breadth_active_10d,)}
 DEFAULT_FAMILIES = tuple(FAMILIES)
 MODULES = {module.STRATEGY_ID: module for books in FAMILIES.values() for module in books}

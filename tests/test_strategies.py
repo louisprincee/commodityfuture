@@ -189,3 +189,29 @@ def test_ts_id_breadth_active_normalization_and_breadth_confirmation():
     assert last["A"] == pytest.approx(1.0)
     assert last["B"] == 0.0 and last["C"] == 0.0
     assert np.isnan(last["D"])
+
+
+def test_identity_basis_skew_ranks_three_factors(monkeypatch):
+    from strategies.member_price import identity_basis_skew as I
+    from strategies.common import hold_cohorts, tail_weights
+
+    dates = pd.bdate_range("2011-01-04", periods=3)
+    names = [f"A{i:02d}" for i in range(20)]
+    ramp = pd.DataFrame(np.tile(np.arange(20.), (3, 1)), index=dates, columns=names)
+    identity = ramp.copy()
+    identity.iloc[:, 0] = np.nan
+    dominant = pd.DataFrame("AA1105", index=dates, columns=names)
+
+    def load_inputs(*args, **kwargs):
+        assert kwargs["partition"] == "oos"
+        return {"STICKY_PERSIST_IDENTITY": identity}, dominant
+    monkeypatch.setattr(I, "load_extension_inputs", load_inputs)
+    monkeypatch.setattr(I, "load_price_factors", lambda *a, **kw: (ramp, ramp))
+
+    base = I.build_targets(pd.DataFrame(), pd.DataFrame(), dates[0], "oos", 1)
+    assert base.selection.candidates_per_day.iloc[0] == 19
+    expected = hold_cohorts(tail_weights(ramp.where(identity.notna())))
+    pd.testing.assert_frame_equal(base.weights, expected, check_freq=False)
+    assert base.weights.iloc[0].loc[lambda r: r.gt(0)].index.tolist() == ["A18", "A19"]
+    assert base.weights.iloc[0].loc[lambda r: r.lt(0)].index.tolist() == ["A01", "A02"]
+

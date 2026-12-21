@@ -18,6 +18,8 @@ def member_tables(symbol: str, dates: pd.DatetimeIndex, *, top20: bool = False,
         C.assert_no_holdout_dates(ranks["trading_date"], f"{symbol} 会员排名")
     elif partition in ("oos", "combined"):
         ranks = D.load_member_rank_span(symbol)
+    elif partition == "through2026":
+        ranks = D.load_member_rank_span(symbol, forward=True)
     else:
         raise ValueError(f"未知分区 {partition}")
     if top20:
@@ -166,10 +168,10 @@ def _load_member_signals(panel, start, partition, jobs, *, extension: tuple[str,
         C.assert_no_holdout_dates(panel["date"], "粘性净多日面板")
     elif partition == "oos":
         C.assert_oos_dates(panel.loc[panel["date"].ge(start), "date"], "粘性净多样本外日面板")
-    elif partition != "combined":
+    elif partition not in ("combined", "through2026"):
         raise ValueError(f"未知分区 {partition}")
 
-    rank_source = "research" if partition == "research" else "span"
+    rank_source = {"research": "research", "through2026": "through2026"}.get(partition, "span")
     eligible, dominant = D.member_universe(panel, start, partition)
     state = None
     for cached_panel, cached_source, cached_state in _SIGNAL_CACHE:

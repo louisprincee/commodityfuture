@@ -22,6 +22,8 @@ def _guard(path: Path, partition: str) -> None:
 def _check_dates(dates, partition: str, what: str) -> None:
     if partition == "research":
         C.assert_no_holdout_dates(dates, what)
+    elif partition == "forward":
+        C.assert_forward_dates(dates, what)
     else:
         C.assert_oos_dates(dates, what)
 
@@ -467,7 +469,7 @@ def build_daily_panel(partition: str = "research", symbols: list[str] | None = N
 
 def symbols_with_member_rank(partition: str) -> set[str]:
     """有品种级多头榜文件的商品代码。完整区间同时查看研究期和样本外。"""
-    parts = ("research", "oos") if partition == "combined" else (partition,)
+    parts = {"combined": ("research", "oos"), "through2026": ("research", "oos", "forward")}.get(partition, (partition,))
     names: set[str] = set()
     for part in parts:
         root = C.daily_dir(part) / "member_rank"
@@ -577,11 +579,12 @@ def load_contracts_span(partition: str = "research") -> pd.DataFrame:
     """研究期只读研究分区。样本外评价把研究期合约接到样本外之前，供滚动窗口预热。"""
     if partition == "research":
         return load_contracts("research")
-    if partition != "oos":
+    if partition not in ("oos", "forward"):
         raise ValueError(f"未知分区 {partition}")
-    research = load_contracts("research")
-    oos = load_contracts("oos")
-    out = pd.concat([research, oos], ignore_index=True)
+    parts = [load_contracts("research"), load_contracts("oos")]
+    if partition == "forward":
+        parts.append(load_contracts("forward"))
+    out = pd.concat(parts, ignore_index=True)
     if out.duplicated(["contract", "date"]).any():
         raise ValueError("合约日行情在研究期与样本外分区重复")
     return out.sort_values(["symbol", "contract", "date"], kind="mergesort").reset_index(drop=True)
@@ -597,13 +600,11 @@ def _concat_rank_frames(research: pd.DataFrame, oos: pd.DataFrame, keys: list[st
     return pd.concat([research, oos], ignore_index=True)
 
 
-def load_member_rank_span(symbol: str) -> pd.DataFrame:
-    """样本外和完整区间共用：研究期排名接在样本外排名之前。"""
-    return _concat_rank_frames(
-        load_member_rank(symbol, "research"),
-        load_member_rank(symbol, "oos"),
-        ["trading_date", "side", "rank", "member_name"],
-    )
+def load_member_rank_span(symbol: str, *, forward: bool = False) -> pd.DataFrame:
+    """样本外和完整区间共用：研究期排名接在样本外排名之前；forward 时再接 2026 前推排名。"""
+    keys = ["trading_date", "side", "rank", "member_name"]
+    out = _concat_rank_frames(load_member_rank(symbol, "research"), load_member_rank(symbol, "oos"), keys)
+    return _concat_rank_frames(out, load_member_rank(symbol, "forward"), keys) if forward else out
 
 
 def load_evaluation_panel() -> pd.DataFrame:
@@ -622,6 +623,21 @@ def load_evaluation_panel() -> pd.DataFrame:
     panel["eligible"] = eligibility(panel)
     evaluation = panel.loc[panel["date"].ge(pd.Timestamp(C.OOS_START)), "date"]
     C.assert_oos_dates(evaluation, "样本外日面板")
+    return panel
+
+
+def load_panel_through_forward() -> pd.DataFrame:
+    """2010 至 2026 前推期末的连续日面板。前推段用 2010–2026 合约行情补前一日收盘。"""
+    base = load_evaluation_panel().drop(columns=["eligible"])
+    forward = build_daily_panel("forward")
+    panel = pd.concat([base, forward[list(base.columns)]], ignore_index=True)
+    if panel.duplicated(["symbol", "date"]).any():
+        raise ValueError("日面板在样本外与前推分区重复")
+    panel = panel.sort_values(["date", "symbol"], kind="mergesort").reset_index(drop=True)
+    panel["roll"] = panel.groupby("symbol")["c1_contract"].transform(lambda s: s.ne(s.shift()))
+    panel.loc[panel.groupby("symbol").cumcount() == 0, "roll"] = False
+    panel["eligible"] = eligibility(panel)
+    C.assert_forward_dates(panel.loc[panel["date"].ge(pd.Timestamp(C.FORWARD_START)), "date"], "前推日面板")
     return panel
 
 

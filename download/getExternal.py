@@ -315,7 +315,7 @@ def run_download(rq, cache: CoverageCache, start: date, end: date,
 def main() -> int:
     parser = argparse.ArgumentParser(description="下载米筐商品期货外部研究数据")
     parser.add_argument("--start-date", default="20100101", help="YYYYMMDD，默认 20100101")
-    default_end = min(date.today() - timedelta(days=1), C.DEFAULT_OOS_END).strftime("%Y%m%d")
+    default_end = min(date.today() - timedelta(days=1), C.FORWARD_END).strftime("%Y%m%d")
     parser.add_argument("--end-date", default=default_end,
                         help=f"YYYYMMDD，默认昨天 ({default_end})")
     parser.add_argument("--symbols", nargs="+", default=DEFAULT_SYMBOLS,
@@ -325,7 +325,7 @@ def main() -> int:
     parser.add_argument("--contract-rank-sides", nargs="+", choices=MEMBER_SIDES,
                         default=MEMBER_CONTRACT_SIDES, help="合约级榜单类型，默认 long short")
     parser.add_argument("--datapath", type=Path, default=C.DATA_ROOT,
-                        help="数据根目录，分别写入 research/daily 和 oos/daily")
+                        help="数据根目录，分别写入 research/daily、oos/daily 和 forward/daily")
     parser.add_argument("--dry-run", action="store_true", help="查询合约清单并显示缺失区间，不下载数据或写文件")
     args = parser.parse_args()
 
@@ -335,8 +335,8 @@ def main() -> int:
         parser.error("日期必须是有效的 YYYYMMDD")
     if start > end:
         parser.error("开始日期不能晚于结束日期")
-    if end > C.DEFAULT_OOS_END:
-        parser.error(f"结束日期不能晚于已登记样本范围 {C.DEFAULT_OOS_END}")
+    if end > C.FORWARD_END:
+        parser.error(f"结束日期不能晚于已登记样本范围 {C.FORWARD_END}")
     if end > date.today():
         parser.error("结束日期不能晚于今天")
 
